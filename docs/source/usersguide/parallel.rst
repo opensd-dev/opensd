@@ -67,6 +67,19 @@ argument to :func:`opensd.run`::
 
    opensd.run(mpi_args=['mpiexec', '-n', '32'])
 
+.. envvar:: OPENSD_LAGGED_COUPLING
+
+   Experimental option for transient runs with multiple MPI ranks and
+   temperature solving enabled. Setting this variable to any value skips the
+   corrective fluid-energy solve. Unset it to use the default
+   predictor–corrector coupling.
+
+.. envvar:: OPENSD_SOLID_NODE_WEIGHT
+
+   Sets the weight of each HSLAB solid node in the MPI rank allocation work
+   estimate. The default is ``1.0``, with a lower bound of ``0.01``. Each
+   HSLAB is solved on one rank.
+
 ----------------------
 Maximizing Performance
 ----------------------
