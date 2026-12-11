@@ -17,7 +17,7 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-#include "xtensor/xview.hpp"
+#include "xtensor/views/xview.hpp"
 
 #include "opensd/capi.h"
 #include "opensd/constants.h"
@@ -49,13 +49,13 @@ fmt::print(
 );
 
   // Write version information
-  fmt::print(
+/*   fmt::print(
     "                 | The OpenSD System Dynamics Code\n"
     "       Copyright | 2024-2025 OpenSD contributors\n"
     "         License | GPL-3.0 license\n"
     "         Version | {}.{}.{}{}{}\n");
     // VERSION_MAJOR, VERSION_MINOR, VERSION_RELEASE, VERSION_DEV ? "-dev" : "",
-    // VERSION_COMMIT_COUNT);
+    // VERSION_COMMIT_COUNT); */
   // fmt::print("     Commit Hash | {}\n", VERSION_COMMIT_HASH);
 
   // Write the date and time
