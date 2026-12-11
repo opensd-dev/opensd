@@ -8,13 +8,13 @@ This section describes the parallelization strategy used in the solver. The impl
 
 Domain Decomposition
 ====================
-A model may consist of multiple flow circuits, where each circuit is defined in terms of its nodes and connecting faces at the basic level. The domain decomposition proceeds in two stages as described below:
+A plant model may comprise multiple flow circuits and heat slabs. The overall domain decomposition is carried out in two stages.
 
 #. **Model decomposition.**
-   The total number of MPI ranks is first distributed among the circuits and HSLABs in the model. The work metric uses the number of fluid nodes in each circuit and the weighted number of solid nodes in each HSLAB (see :envvar:`OPENSD_SOLID_NODE_WEIGHT`). Each HSLAB is solved on one rank, keeping its complete conduction matrix together, including axial conduction between neighboring solid nodes where present. For each circuit, a dedicated MPI communicator is created via ``MPI_Comm_Split``.
+   The total number of MPI ranks is first distributed among the circuits and heat slabs in the model. Each heat slab is treated as one circuit-like unit at this stage. The allocation is weighted according to circuit and heat slab workload. By default, a solid node is assigned the same weight as a fluid node (see :envvar:`OPENSD_SOLID_NODE_WEIGHT`). Larger circuits receive proportionally more ranks, while smaller circuits may share a rank. For each circuit, a dedicated MPI communicator is created using ``MPI_Comm_Split``.
 
 #. **Circuit decomposition.**
-   Within each circuit assigned more than one rank, the ranks belonging to its communicator are used to partition the circuit graph using METIS :cite:`metis2013`. The nodes are partitioned using ``METIS_PartGraphKway``, which aims to balance the workload while minimizing inter-process communication. After node partitioning, each face is assigned to the same rank as its upstream node. Ghost nodes and faces are identified at partition boundaries, and corresponding ghost data structures are created during initialization. These ghost entities provide the minimal boundary information needed for inter-rank communication during the simulation.
+   Only a circuit assigned more than one rank requires internal decomposition. A multi-rank flow circuit is partitioned using METIS :cite:`metis2013`. A circuit assigned one rank remains intact, avoiding unnecessary partition boundaries and communication. OpenSD keeps each heat slab on one rank to preserve its complete solid-energy system, including axial conduction. After partitioning a flow circuit, each face is assigned to the same rank as its upstream node. Ghost nodes and faces are then identified at partition boundaries and created during initialization.
 
 This hierarchical strategy allows the solver to adapt naturally to different problem sizes and processor counts. A single circuit may span multiple MPI ranks, while multiple circuits may be mapped onto different subsets of ranks or even share the same rank when the number of circuits exceeds the number of available processes.
 
