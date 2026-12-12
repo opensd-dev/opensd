@@ -442,21 +442,21 @@ int opensd_simulation_init()
   
   opensd_reset();
 
-/*   // If this is a restart run, load the state point data and binary source
-  // file
-  if (settings::restart_run) {
-    load_state_point();
-    write_message("Resuming simulation...", 6);
-  } else {
-    // Only initialize primary source bank for eigenvalue simulations
-    if (settings::run_mode == RunMode::EIGENVALUE &&
-        settings::solver_type == SolverType::MONTE_CARLO) {
-      initialize_source();
+  /*   // If this is a restart run, load the state point data and binary source
+    // file
+    if (settings::restart_run) {
+      load_state_point();
+      write_message("Resuming simulation...", 6);
+    } else {
+      // Only initialize primary source bank for eigenvalue simulations
+      if (settings::run_mode == RunMode::EIGENVALUE &&
+          settings::solver_type == SolverType::MONTE_CARLO) {
+        initialize_source();
+      }
     }
-  }
- */
+  */
 
-/*   // Display header
+  /*   // Display header
   if (mpi::master) {
     if (settings::run_mode == RunMode::FIXED_SOURCE) {
       if (settings::solver_type == SolverType::MONTE_CARLO) {
@@ -492,39 +492,39 @@ int opensd_simulation_finalize()
   // Start finalization timer
   simulation::time_finalize.start();
 
-for (auto& circuit : model::circuits_owned) {
-auto &A = circuit->A;  // alias
-auto &b = circuit->b;  // alias
-auto &pc = circuit->pc;  // alias
-auto &Ah = circuit->Ah;  // alias
-auto &bh = circuit->bh;  // alias
-auto &enth = circuit->enth;  // alias
-auto &ksp = circuit->ksp;  // alias
-auto &ksph = circuit->ksph;  // alias
+  for (auto& circuit : model::circuits_owned) {
+    auto &A = circuit->A;  // alias
+    auto &b = circuit->b;  // alias
+    auto &pc = circuit->pc;  // alias
+    auto &Ah = circuit->Ah;  // alias
+    auto &bh = circuit->bh;  // alias
+    auto &enth = circuit->enth;  // alias
+    auto &ksp = circuit->ksp;  // alias
+    auto &ksph = circuit->ksph;  // alias
+    
+    KSPDestroy(&ksp);
+    KSPDestroy(&ksph);
+    MatDestroy(&A);
+    VecDestroy(&b);
+    VecDestroy(&pc);
+    MatDestroy(&Ah);
+    VecDestroy(&bh);
+    VecDestroy(&enth);
+    VecDestroy(&circuit->pc_local);
+    
+    VecDestroy(&circuit->vflow_gues_local);
+    VecDestroy(&circuit->aminus_local);
+    VecDestroy(&circuit->aplus_local);
+    VecDestroy(&circuit->bplus_local);
+    VecDestroy(&circuit->bminus_local);
+    VecDestroy(&circuit->velocity_local);
+    VecDestroy(&circuit->rhomass_local);
+  
+  }
 
-KSPDestroy(&ksp);
-KSPDestroy(&ksph);
-MatDestroy(&A);
-VecDestroy(&b);
-VecDestroy(&pc);
-MatDestroy(&Ah);
-VecDestroy(&bh);
-VecDestroy(&enth);
-VecDestroy(&circuit->pc_local);
-
-VecDestroy(&circuit->vflow_gues_local);
-VecDestroy(&circuit->aminus_local);
-VecDestroy(&circuit->aplus_local);
-VecDestroy(&circuit->bplus_local);
-VecDestroy(&circuit->bminus_local);
-VecDestroy(&circuit->velocity_local);
-VecDestroy(&circuit->rhomass_local);
-
-}
-
-// #ifdef OPENMC_MPI
-  // broadcast_results();
-// #endif
+  // #ifdef OPENMC_MPI
+    // broadcast_results();
+  // #endif
 
   // Stop timers and show timing statistics
   simulation::time_finalize.stop();
