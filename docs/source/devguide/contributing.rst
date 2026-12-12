@@ -13,7 +13,7 @@ The general steps for contributing are as follows:
 
    .. code-block:: sh
 
-       git clone --recurse-submodules git@github.com:yourusername/opensd.git
+       git clone git@github.com:yourusername/opensd.git
        cd opensd
        git checkout -b newbranch develop
 

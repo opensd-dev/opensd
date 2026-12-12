@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.22)
 
 project(OpenSD)
 
@@ -10,7 +10,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 #===============================================================================
 # Command line options
 #===============================================================================
-option(OPENSD_USE_MPI         "Enable MPI"                                           OFF)
+option(OPENSD_USE_MPI         "Enable MPI"                                           ON)
 
 message(STATUS "OPENSD_USE_MPI ${OPENSD_USE_MPI}")
 
@@ -34,13 +34,12 @@ endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(PETSC REQUIRED IMPORTED_TARGET petsc)
 
-find_package(fmt REQUIRED)
 find_package(GSL REQUIRED)
 
-find_package(pybind11 REQUIRED)
 find_package(Python COMPONENTS Interpreter Development REQUIRED)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+include(cmake/Dependencies.cmake)
 
 # Add bindings library
 add_library(bindings MODULE src/bindings.cpp)
@@ -50,7 +49,7 @@ target_include_directories(bindings
     PRIVATE
         include
         ${Python_INCLUDE_DIRS}        # <--- this is key for Python.h
-        ${CMAKE_SOURCE_DIR}/externals/CoolProp/include
+        ${coolprop_SOURCE_DIR}/include
         ${MPI_CXX_INCLUDE_DIRS}
 )
 
@@ -68,34 +67,7 @@ set_target_properties(bindings PROPERTIES PREFIX "" SUFFIX ".so" BUILD_RPATH "${
 message(STATUS "Python include dirs: ${Python_INCLUDE_DIRS}")
 message(STATUS "Python libraries: ${Python_LIBRARIES}")
 
-set(COOLPROP_STATIC_LIBRARY ON CACHE BOOL "Build static CoolProp library" FORCE)
 SET(EXENAME opensd)
-
-
-macro(find_package_write_status pkg)
-  find_package(${pkg} QUIET NO_SYSTEM_ENVIRONMENT_PATH)
-  if(${pkg}_FOUND)
-    message(STATUS "Found ${pkg}: ${${pkg}_DIR} (version ${${pkg}_VERSION})")
-  else()
-    message(STATUS "Did not find ${pkg}, will use submodule instead")
-  endif()
-endmacro()
-
-# Check to see if submodules exist (by checking one)
-if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/externals/pugixml/CMakeLists.txt")
-  message(FATAL_ERROR "The git submodules were not downloaded! GIT_SUBMODULE was \
-    turned off or failed. Please update submodules and try again.")
-endif()
-
-#===============================================================================
-# pugixml library
-#===============================================================================
-
-find_package_write_status(pugixml)
-if (NOT pugixml_FOUND)
-  add_subdirectory(externals/pugixml)
-  set_target_properties(pugixml PROPERTIES CXX_STANDARD 14 CXX_EXTENSIONS OFF)
-endif()
 
 # Find METIS manually since no config file is provided
 find_path(METIS_INCLUDE_DIR metis.h
@@ -113,8 +85,6 @@ else()
   message(STATUS "Found METIS include: ${METIS_INCLUDE_DIR}")
 endif()
 
-
-add_subdirectory ("${CMAKE_SOURCE_DIR}/externals/CoolProp")
 include_directories(${HDF5_INCLUDE_DIRS})
 include_directories(include)
 
@@ -128,28 +98,27 @@ add_executable(${EXENAME} src/main.cpp)
 
 target_include_directories(${EXENAME} PUBLIC
   include
-  externals/CoolProp/externals/Eigen
-  externals/CoolProp/include
-  external/fmtlib
+  ${coolprop_SOURCE_DIR}/externals/Eigen
+  ${coolprop_SOURCE_DIR}/include
   ${MPI_CXX_INCLUDE_DIRS}
-  ${METIS_INCLUDE_DIRS}
+  ${METIS_INCLUDE_DIR}
   ${Python_INCLUDE_DIRS}
 )
 
 target_include_directories(opensd_core PUBLIC
   include
-  externals/CoolProp/externals/Eigen
-  externals/CoolProp/include
-  external/fmtlib
+  ${coolprop_SOURCE_DIR}/externals/Eigen
+  ${coolprop_SOURCE_DIR}/include
   ${MPI_CXX_INCLUDE_DIRS}
-  ${METIS_INCLUDE_DIRS}
+  ${METIS_INCLUDE_DIR}
   ${Python_INCLUDE_DIRS}
 )
 
 target_link_libraries(opensd_core
   PUBLIC
     CoolProp
-    pugixml
+    pugixml::pugixml
+    pybind11::embed
     ${HDF5_C_LIBRARIES} ${HDF5_HL_LIBRARIES}
     MPI::MPI_CXX
     PkgConfig::PETSC
@@ -180,7 +149,8 @@ target_link_libraries(${EXENAME}
 #   target_link_libraries(${EXENAME} MPI::MPI_CXX)
 # endif()
 
-install(TARGETS ${EXENAME})
+set_target_properties(${EXENAME} PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
+install(TARGETS ${EXENAME} opensd_core RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
 
 if(BUILD_TESTING)
   execute_process(

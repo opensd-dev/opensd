@@ -15,10 +15,11 @@ be installed using the package manager:
 
 .. code-block:: sh
 
-    sudo apt install g++ cmake
+    sudo apt install build-essential cmake git pkg-config python3-dev \
+        openmpi-bin libopenmpi-dev libhdf5-dev libpetsc-real-dev libgsl-dev libmetis-dev
 
-After the packages have been installed, follow the instructions to build from
-source below.
+Use CMake 3.22 or newer and a C++20 compiler. CMake downloads CoolProp and
+any missing fmt, pybind11 and pugixml packages during configuration.
 
 Building Source on Linux
 ------------------------
@@ -31,7 +32,7 @@ download and install OpenSD by entering the following commands in a terminal:
 
 .. code-block:: sh
 
-    git clone --recurse-submodules https://github.com/opensd-dev/opensd.git
+    git clone https://github.com/opensd-dev/opensd.git
     cd opensd
     mkdir build && cd build
     cmake ..

@@ -1,4 +1,7 @@
 # Created by https://www.toptal.com/developers/gitignore/api/python,c++,cmake
+# Local checkouts left over from the former Git submodules
+/externals/CoolProp/
+/externals/pugixml/
 # Edit at https://www.toptal.com/developers/gitignore?templates=python,c++,cmake
 
 ### C++ ###

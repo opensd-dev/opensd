@@ -17,7 +17,6 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-#include "xtensor/views/xview.hpp"
 
 #include "opensd/capi.h"
 #include "opensd/constants.h"
