@@ -18,13 +18,13 @@ class fluid(fluidframe):
         self._p = 1.E5
 
     def update(self,input_pair,val1,val2):
-        if input_pair == 9: #PT_INPUTS tag in CoolProp
+        if input_pair == 17: #PT_INPUTS tag in CoolProp
             self._T = val2
             self._hmass = self._cpmass*self._T
-        elif input_pair == 20: #HmassP_INPUTS tag in CoolProp
+        elif input_pair == 28: #HmassP_INPUTS tag in CoolProp
             self._T = val1/self._cpmass
             self._hmass = self._cpmass*self._T
-        elif input_pair == 2: #PQ_INPUTS
+        elif input_pair == 3: #PQ_INPUTS
             if (val2 >= 0. and val2 <= 1.):
                 self._T = 883.+273.
                 self._hmass = self._cpmass*self._T + val2*2.23E6

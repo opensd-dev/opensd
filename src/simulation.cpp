@@ -1,4 +1,16 @@
 //! \file simulation.cpp
+//! \brief Simulation time stepping, MPI work allocation, and restart output.
+//!
+//! **Model decomposition.** MPI ranks are first distributed among the flow
+//! circuits and heat slabs according to workload. By default, a solid node
+//! has the same weight as a fluid node. `OPENSD_SOLID_NODE_WEIGHT` adjusts
+//! the solid-node weight. Larger flow circuits can receive more ranks, while
+//! smaller components may share a rank. Each flow circuit gets a dedicated
+//! communicator via `MPI_Comm_split`.
+//!
+//! **Circuit decomposition.** Only flow circuits assigned more than one rank
+//! are partitioned using METIS. Each heat slab remains on one rank to preserve
+//! its complete solid-energy system, including axial conduction.
 #include "opensd/simulation.h"
 
 #include <iostream>
@@ -28,8 +40,15 @@
 // C API functions
 //==============================================================================
 
-// OPENSD_RUN encompasses all the main logic where iterations are performed
-// over the time steps 
+//! \brief Advance through the configured time slots and write the final restart state.
+//!
+//! Each coupled iteration converges mass and momentum before solving energy
+//! when temperature solving is enabled. In multirank transients, the HSLAB
+//! owner solves the solid energy system while fluid ranks compute a predictor
+//! using the previous interface state. The fluid ranks then correct the
+//! predictor using the new wall state. Setting `OPENSD_LAGGED_COUPLING` skips
+//! the correction. All ranks use the global residual maxima to decide when
+//! to advance to the next time slot.
 
 int opensd_run()
 {
@@ -40,10 +59,6 @@ int opensd_run()
   opensd::simulation::time_total.start();
   opensd_simulation_init();
 
-  // Ensure that a timestep isn't executed in the case that the maximum number of
-  // time steps has already been run in a restart statepoint file
-
-  // opensd::settings::alpha_mom
   openFile("outputfile");
 
   // Loop through time slots
@@ -83,6 +98,7 @@ int opensd_run()
           fout.close();
 		}
 
+        // Use global residual maxima so all ranks leave the flow loop together.
         PetscReal eps_local[] = {eps_m, eps_p};
         PetscReal eps_global[2];
         MPI_Allreduce(eps_local, eps_global, 2, MPIU_REAL, MPIU_MAX,
@@ -127,8 +143,9 @@ int opensd_run()
         bool fluid_energy_predicted = false;
         solid::sync_fluid_state();
         if (mpi::n_procs > 1 && trans_sim) {
-          // Overlap the HSLAB solve with a fluid predictor, then correct the
-          // fluid energy solution after publishing the current wall state.
+          // Overlap the HSLAB solve on its owner with a fluid energy predictor
+          // that uses the previous interface state. Publish the new wall state
+          // before the corrective solve.
           solid::exec_energy(simulation::current_time, simulation::delt,
                              trans_sim, alpha_heat, main_iter, false);
           exec_energy(simulation::current_time, simulation::delt, trans_sim, alpha_ener, main_iter);
@@ -138,10 +155,13 @@ int opensd_run()
           solid::exec_energy(simulation::current_time, simulation::delt,
                              trans_sim, alpha_heat, main_iter);
         }
+        // Setting OPENSD_LAGGED_COUPLING skips only the transient correction.
         if (!fluid_energy_predicted ||
             std::getenv("OPENSD_LAGGED_COUPLING") == nullptr)
           exec_energy(simulation::current_time, simulation::delt, trans_sim,
                       alpha_ener, main_iter);
+        // Return the updated fluid boundary temperatures to the HSLAB owners
+        // before evaluating the coupled residuals.
         solid::sync_boundary_temperatures();
         // std::exit(1);
 
@@ -210,7 +230,8 @@ int opensd_run()
     std::cout << "Execution time = " << MPI_Wtime() - start_time << std::endl;
   }
 
-  // Collect distributed circuit state before rank 0 writes the restart file.
+  // Gather owned node and face states in model index order so rank 0 can
+  // write a complete restart file, including entities owned by other ranks.
   for (auto& circuit : model::circuits) {
     enum NodeStateField {
       NodeHeatInput,
@@ -536,13 +557,13 @@ bool initialized {false};
 //==============================================================================
 
 struct Allocation {
-  std::vector<int> ranks_for_c;  // number of ranks assigned to each circuit
-  std::vector<int> start;        // starting rank for each circuit
+  std::vector<int> ranks_for_c;  // number of ranks assigned to each component
+  std::vector<int> start;        // first rank assigned to each component
 };
 
-// ------------------------------------------------------
-// Weighted allocator: works even if #circuits > #procs
-// ------------------------------------------------------
+//! Allocate rank ranges in proportion to the estimated component work.
+//! If components outnumber ranks, assign each component to the least-loaded
+//! rank in descending order of estimated work.
 Allocation allocate_circuits(int P, const std::vector<long long>& work) {
   int C = (int)work.size();
   Allocation alloc;
@@ -629,11 +650,14 @@ Allocation allocate_circuits(int P, const std::vector<long long>& work) {
   return alloc;
 }
 
+//! Assign ranks to flow circuits and HSLABs, then partition multi-rank
+//! flow circuits and initialize their PETSc matrices and ghost vectors.
 void calculate_work()
 {
 	
 
-  // build work metric
+  // Index flow circuits first, then HSLABs. Use one unit of work per fluid
+  // node and OPENSD_SOLID_NODE_WEIGHT units per solid node (default 1).
 std::vector<long long> work;
 work.reserve(model::circuits.size() + model::hslabs.size());
 for (auto& c : model::circuits) {
@@ -658,8 +682,8 @@ Allocation alloc = allocate_circuits(mpi::n_procs, work);
 auto& ranks_for_c = alloc.ranks_for_c;
 auto& start       = alloc.start;
 
-// Treat each HSLAB as an atomic model component. This keeps its complete
-// matrix on one rank, including any present or future axial-conduction terms.
+// Keep each HSLAB's complete solid-energy system on one rank, including axial
+// conduction. Redistribute any excess HSLAB ranks among the flow circuits.
 int excess_ranks = 0;
 for (size_t hidx = 0; hidx < model::hslabs.size(); ++hidx) {
   const size_t aidx = model::circuits.size() + hidx;
@@ -863,12 +887,12 @@ for (PetscInt i = 0; i < nvtxs; ++i) {
     counts[part[i]]++;
 }
 
-// 2. Compute starting offsets for each rank
+// Compute the first PETSc node index owned by each circuit rank.
 std::vector<PetscInt> offsets(cir_size, 0);
 for (int r = 1; r < cir_size; ++r) {
     offsets[r] = offsets[r-1] + counts[r-1];
 }
-// 3. Map old index → new contiguous index
+// Map between model node indices and PETSc indices grouped by owning rank.
 circuit->old2new.resize(nvtxs);
 circuit->new2old.resize(nvtxs);
 std::vector<PetscInt> position = offsets; // running positions
