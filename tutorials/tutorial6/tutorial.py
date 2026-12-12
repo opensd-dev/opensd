@@ -2,6 +2,8 @@
 
 import opensd
 import math
+import os
+from time import perf_counter
 
 # Define sodium (shell side)
 Na6 = opensd.Fluid(name="Na6")
@@ -115,7 +117,14 @@ actions = opensd.Actions([a1])
 actions.export_to_xml()
 
 
-opensd.run(mpi_args=['mpiexec', '-n', '1'],opensd_exec='/mnt/c/codes/opensd/build/opensd',threads=1)
+def run_phase():
+    start = perf_counter()
+    opensd.run(mpi_args=['mpiexec', '-n', os.getenv('OPENSD_MPI_RANKS', '1')],
+               opensd_exec=os.getenv('OPENSD_EXEC', 'opensd'), threads=1)
+    return perf_counter() - start
+
+
+steady = run_phase()
 
 settings.run_mode = "transient"
 settings.no_main_iter = 500
@@ -123,5 +132,9 @@ settings.tim_slot = [[1.0, 50.0]]
 settings.flag_write = False
 settings.export_to_xml()
 
-opensd.run(mpi_args=['mpiexec', '-n', '1'],opensd_exec='/mnt/c/codes/opensd/build/opensd',threads=1)
+transient = run_phase()
+print(f"Steady: {steady:.4f} s, transient: {transient:.4f} s, total: {steady + transient:.4f} s")
+if os.getenv('OPENSD_TIMINGS'):
+    with open(os.environ['OPENSD_TIMINGS'], 'w') as timings:
+        timings.write(f"{steady},{transient}\n")
 
