@@ -2,8 +2,6 @@ cmake_minimum_required(VERSION 3.22)
 
 project(OpenSD)
 
-include(CTest)
-
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -11,6 +9,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Command line options
 #===============================================================================
 option(OPENSD_USE_MPI         "Enable MPI"                                           ON)
+option(OPENSD_BUILD_TESTS "Build C++ unit tests" ON)
 
 message(STATUS "OPENSD_USE_MPI ${OPENSD_USE_MPI}")
 
@@ -152,38 +151,14 @@ target_link_libraries(${EXENAME}
 set_target_properties(${EXENAME} PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
 install(TARGETS ${EXENAME} opensd_core RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
 
-if(BUILD_TESTING)
-  execute_process(
-    COMMAND ${Python_EXECUTABLE} -m pytest --version
-    RESULT_VARIABLE OPENSD_PYTEST_STATUS
-    OUTPUT_QUIET
-    ERROR_QUIET
-  )
+# Tutorials import bindings as a top-level Python module.
+set_target_properties(bindings PROPERTIES INSTALL_RPATH "$ORIGIN/../..")
+install(TARGETS bindings LIBRARY DESTINATION
+  "lib/python${Python_VERSION_MAJOR}.${Python_VERSION_MINOR}/site-packages")
 
-  if(OPENSD_PYTEST_STATUS EQUAL 0)
-    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_geometry.py")
-      add_test(
-        NAME python_geometry
-        COMMAND ${Python_EXECUTABLE} -m pytest -q
-                ${CMAKE_SOURCE_DIR}/tests/test_geometry.py
-      )
-      set_tests_properties(python_geometry PROPERTIES
-        ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}"
-        LABELS "unit;python;hslab"
-      )
-    endif()
-
-    add_test(
-      NAME python_hslab_tutorial
-      COMMAND ${Python_EXECUTABLE} -m pytest -q -k tutorial6
-              ${CMAKE_SOURCE_DIR}/tests/regression_tests/tutorials/test_tutorials.py
-    )
-    set_tests_properties(python_hslab_tutorial PROPERTIES
-      ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}"
-      LABELS "regression;python;tutorials;hslab"
-      TIMEOUT 120
-    )
-  else()
-    message(WARNING "pytest is unavailable; Python CTests will not be registered")
+if(OPENSD_BUILD_TESTS)
+  include(CTest)
+  if(BUILD_TESTING)
+    add_subdirectory(tests/cpp_unit_tests)
   endif()
 endif()

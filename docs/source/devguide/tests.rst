@@ -14,8 +14,11 @@ functions/classes in the OpenSD Python API.
 Prerequisites
 -------------
 
-- The test suite relies on the third-party `pytest <https://docs.pytest.org>`_
-  package. To run either or both the regression and unit test suites, it is
+- CMake builds the C++ tests by default and fetches Catch2 if needed.
+  Configure with ``-DOPENSD_BUILD_TESTS=OFF`` to skip them.
+
+- The Python tests use `pytest <https://docs.pytest.org>`_.
+  To run the Python tests, it is
   assumed that you have OpenSD fully installed, i.e., the :ref:`scripts_opensd`
   executable is available on your :envvar:`PATH` and the :mod:`opensd` Python
   module is importable. In development where it would be onerous to continually

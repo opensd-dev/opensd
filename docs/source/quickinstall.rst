@@ -47,6 +47,10 @@ should specify an installation directory where you have write access, e.g.
 
     cmake -DCMAKE_INSTALL_PREFIX=$HOME/.local ..
 
+CMake installs ``bindings.so`` under ``lib/pythonX.Y/site-packages`` in the
+installation prefix. If using a virtual environment, install into its prefix
+with ``cmake --install . --prefix "$VIRTUAL_ENV"`` from the build directory.
+
 The :mod:`opensd` Python package must be installed separately. The easiest way
 to install it is using `pip <https://pip.pypa.io/en/stable/>`_.
 From the root directory of the OpenSD repository, run:
