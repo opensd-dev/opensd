@@ -650,115 +650,111 @@ Allocation allocate_circuits(int P, const std::vector<long long>& work) {
 //! Assign ranks to flow circuits and HSLABs, then partition multi-rank
 //! flow circuits and initialize their PETSc matrices and ghost vectors.
 void calculate_work()
-{
-	
+{	
 
   // Index flow circuits first, then HSLABs. Use one unit of work per fluid
   // node and OPENSD_SOLID_NODE_WEIGHT units per solid node (default 1).
-std::vector<long long> work;
-work.reserve(model::circuits.size() + model::hslabs.size());
-for (auto& c : model::circuits) {
-  work.push_back(static_cast<long long>(c->nodes.size()));
-}
-
-double solid_node_weight = 1.0;
-if (const char* value = std::getenv("OPENSD_SOLID_NODE_WEIGHT")) {
-  solid_node_weight = std::max(0.01, std::atof(value));
-}
-for (auto& hslab : model::hslabs) {
-  long long solid_nodes = 0;
-  for (auto& layer : hslab->layers) {
-    solid_nodes += static_cast<long long>(layer->snodes.size());
+  std::vector<long long> work;
+  work.reserve(model::circuits.size() + model::hslabs.size());
+  for (auto& c : model::circuits) {
+    work.push_back(static_cast<long long>(c->nodes.size()));
   }
-  work.push_back(std::max(1LL, static_cast<long long>(
-      std::llround(solid_node_weight * solid_nodes))));
-}
-
-// allocate
-Allocation alloc = allocate_circuits(mpi::n_procs, work);
-auto& ranks_for_c = alloc.ranks_for_c;
-auto& start       = alloc.start;
-
-// Keep each HSLAB's complete solid-energy system on one rank, including axial
-// conduction. Redistribute any excess HSLAB ranks among the flow circuits.
-int excess_ranks = 0;
-for (size_t hidx = 0; hidx < model::hslabs.size(); ++hidx) {
-  const size_t aidx = model::circuits.size() + hidx;
-  if (ranks_for_c[aidx] > 1) {
-    excess_ranks += ranks_for_c[aidx] - 1;
-    ranks_for_c[aidx] = 1;
+  
+  double solid_node_weight = 1.0;
+  if (const char* value = std::getenv("OPENSD_SOLID_NODE_WEIGHT")) {
+    solid_node_weight = std::max(0.01, std::atof(value));
   }
-}
-if (excess_ranks > 0 && !model::circuits.empty()) {
-  while (excess_ranks-- > 0) {
-    size_t best = 0;
-    for (size_t i = 1; i < model::circuits.size(); ++i) {
-      if (work[i] * ranks_for_c[best] > work[best] * ranks_for_c[i]) best = i;
+  for (auto& hslab : model::hslabs) {
+    long long solid_nodes = 0;
+    for (auto& layer : hslab->layers) {
+      solid_nodes += static_cast<long long>(layer->snodes.size());
     }
-    ++ranks_for_c[best];
+    work.push_back(std::max(1LL, static_cast<long long>(
+        std::llround(solid_node_weight * solid_nodes))));
   }
-  start[0] = 0;
-  for (size_t i = 1; i < start.size(); ++i)
-    start[i] = start[i - 1] + ranks_for_c[i - 1];
-}
-
-
-model::circuits_owned.clear();
-model::hslabs_owned.clear();
+  
+  // allocate
+  Allocation alloc = allocate_circuits(mpi::n_procs, work);
+  auto& ranks_for_c = alloc.ranks_for_c;
+  auto& start       = alloc.start;
+  
+  // Keep each HSLAB's complete solid-energy system on one rank, including axial
+  // conduction. Redistribute any excess HSLAB ranks among the flow circuits.
+  int excess_ranks = 0;
+  for (size_t hidx = 0; hidx < model::hslabs.size(); ++hidx) {
+    const size_t aidx = model::circuits.size() + hidx;
+    if (ranks_for_c[aidx] > 1) {
+      excess_ranks += ranks_for_c[aidx] - 1;
+      ranks_for_c[aidx] = 1;
+    }
+  }
+  if (excess_ranks > 0 && !model::circuits.empty()) {
+    while (excess_ranks-- > 0) {
+      size_t best = 0;
+      for (size_t i = 1; i < model::circuits.size(); ++i) {
+        if (work[i] * ranks_for_c[best] > work[best] * ranks_for_c[i]) best = i;
+      }
+      ++ranks_for_c[best];
+    }
+    start[0] = 0;
+    for (size_t i = 1; i < start.size(); ++i)
+      start[i] = start[i - 1] + ranks_for_c[i - 1];
+  }
+  
+  
+  model::circuits_owned.clear();
+  model::hslabs_owned.clear();
 
   for (size_t cidx = 0; cidx < model::circuits.size(); ++cidx) {
     auto& circuit = model::circuits[cidx];
     // std::cout << circuit->identifier << std::endl;
 
-
-
-
-int world_rank = mpi::rank; // 0..P-1
-int color = MPI_UNDEFINED;
-int key   = 0;
-
-  int lo = start[cidx];
-  int hi = start[cidx] + ranks_for_c[cidx];
-  if (world_rank >= lo && world_rank < hi) {
-    color = (int)cidx;                  // one color per circuit
-    key   = world_rank - lo;         // rank inside that circuit
-  }
-
-MPI_Comm circuit_comm = MPI_COMM_NULL;
-MPI_Comm_split(mpi::intracomm, color, key, &circuit_comm);
-
-if (settings::verbosity >= 6) {
-std::cout << "Rank " << world_rank
-          << " checking circuit " << circuit->identifier
-          << " lo=" << lo << " hi=" << hi
-          << " color=" << color << " key=" << key
-          << std::endl;
-}
-
-// if this process is NOT part of this circuit, skip it entirely
+    int world_rank = mpi::rank; // 0..P-1
+    int color = MPI_UNDEFINED;
+    int key   = 0;
+    
+    int lo = start[cidx];
+    int hi = start[cidx] + ranks_for_c[cidx];
+    if (world_rank >= lo && world_rank < hi) {
+      color = (int)cidx;                  // one color per circuit
+      key   = world_rank - lo;         // rank inside that circuit
+    }
+    
+    MPI_Comm circuit_comm = MPI_COMM_NULL;
+    MPI_Comm_split(mpi::intracomm, color, key, &circuit_comm);
+    
+    if (settings::verbosity >= 6) {
+    std::cout << "Rank " << world_rank
+              << " checking circuit " << circuit->identifier
+              << " lo=" << lo << " hi=" << hi
+              << " color=" << color << " key=" << key
+              << std::endl;
+    }
+    
+    // if this process is NOT part of this circuit, skip it entirely
     if (circuit_comm == MPI_COMM_NULL) {
       // Remember to set these so other code knows this process doesn't participate.
       circuit->comm = MPI_COMM_NULL;
       continue;
     }
-
-// store communicator and local rank/size
-  circuit->comm = circuit_comm;
-  int cir_rank=-1, cir_size=-1;
-  MPI_Comm_rank(circuit_comm, &cir_rank);
-  MPI_Comm_size(circuit_comm, &cir_size);
-  circuit->rank_in_comm = cir_rank;
-  circuit->comm_size    = cir_size;
-
-if (settings::verbosity >= 6) {
-std::cout << "Global rank " << mpi::rank
-          << " -> Circuit " << circuit->identifier
-          << " | circuit rank: " << circuit->rank_in_comm
-          << " / " << (circuit->comm_size - 1)
-          << " (comm_size=" << circuit->comm_size << ")"
-          << std::endl;
-}
- model::circuits_owned.push_back(circuit);
+    
+    // store communicator and local rank/size
+    circuit->comm = circuit_comm;
+    int cir_rank=-1, cir_size=-1;
+    MPI_Comm_rank(circuit_comm, &cir_rank);
+    MPI_Comm_size(circuit_comm, &cir_size);
+    circuit->rank_in_comm = cir_rank;
+    circuit->comm_size    = cir_size;
+    
+    if (settings::verbosity >= 6) {
+    std::cout << "Global rank " << mpi::rank
+              << " -> Circuit " << circuit->identifier
+              << " | circuit rank: " << circuit->rank_in_comm
+              << " / " << (circuit->comm_size - 1)
+              << " (comm_size=" << circuit->comm_size << ")"
+              << std::endl;
+    }
+    model::circuits_owned.push_back(circuit);
   }
 
   for (size_t hidx = 0; hidx < model::hslabs.size(); ++hidx) {
@@ -784,9 +780,9 @@ std::cout << "Global rank " << mpi::rank
   for (size_t cidx = 0; cidx < model::circuits.size(); ++cidx) {
     auto& circuit = model::circuits[cidx];
 
-  MPI_Comm circuit_comm = circuit->comm;
-  int cir_rank = circuit->rank_in_comm;
-  int cir_size = circuit->comm_size;
+    MPI_Comm circuit_comm = circuit->comm;
+    int cir_rank = circuit->rank_in_comm;
+    int cir_size = circuit->comm_size;
 
 
     if (circuit_comm == MPI_COMM_NULL) {
