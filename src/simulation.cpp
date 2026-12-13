@@ -59,7 +59,7 @@ int opensd_run()
   opensd::simulation::time_total.start();
   opensd_simulation_init();
 
-  openFile("outputfile");
+  if (settings::flag_write && mpi::rank == 0) openFile("outputfile");
 
   // Loop through time slots
   for (int i = 0; i < settings::tim_slot.size(); ++i) {
@@ -220,11 +220,8 @@ int opensd_run()
       // lmass.update(time, delt);
     // }
 
-    if (settings::flag_write) {
-	if (mpi::rank == 0) {
-      writeOutput(simulation::current_time, simulation::delt);
-	}
-    }
+    // All owners contribute to the output row, even when rank zero owns no fluid.
+    if (settings::flag_write) writeOutput(simulation::current_time, simulation::delt);
   }
   if (mpi::rank == 0) {
     std::cout << "Execution time = " << MPI_Wtime() - start_time << std::endl;

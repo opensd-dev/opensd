@@ -4,12 +4,14 @@
 #include "opensd/circuit.h"
 #include "opensd/file_utils.h"
 #include "opensd/settings.h"
+#include "opensd/message_passing.h"
 
 #include <deque>
 #include <filesystem>
 #include <iostream>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace opensd {
 
@@ -34,28 +36,6 @@ std::unordered_map<std::string, std::function<double(const Node&)>> nodeAttribut
   // {"volume", &Node::volume},
   // {"velocity", &Node::velocity},
   // Add other mappings as needed
-};
-
-double mean_pipe_face_value(const Pipe& pipe, const std::function<double(const PFace&)>& getter)
-{
-  if (pipe.faces.empty()) return 0.0;
-
-  double total = 0.0;
-  for (const auto& face : pipe.faces) {
-    if (face) total += getter(*face);
-  }
-  return total / pipe.faces.size();
-}
-
-// Map to access pipe-level output attributes by string
-std::unordered_map<std::string, std::function<double(const Pipe&)>> pipeAttributeMap = {
-  {"vflow", [](const Pipe& pipe) {
-    return mean_pipe_face_value(pipe, [](const PFace& face) { return face.vflow_gues; });
-  }},
-  {"velocity", [](const Pipe& pipe) {
-    return mean_pipe_face_value(pipe, [](const PFace& face) { return face.velocity; });
-  }},
-  {"mflow", &Pipe::mflow}
 };
 
 std::unordered_map<std::string, std::function<double(const Face&)>> faceAttributeMap = {
@@ -100,7 +80,7 @@ std::string buildHeader()
   std::ostringstream out;
   out << " time(s)";
 
-  for (const auto& circuit : model::circuits_owned) {
+  for (const auto& circuit : model::circuits) {
     for (const auto& ger : circuit->gers) {
       appendHeaderCell(out, "vflow_gues:" + ger->identifier);
     }
@@ -216,7 +196,7 @@ void Calculate::update(double time, double delt)
 }
 
 void writeOutput(double time, double delt) {
-  if (!output_has_header) {
+  if (mpi::rank == 0 && !output_has_header) {
     writeHeader();
   }
   writeValue(time, delt);
@@ -228,36 +208,55 @@ void writeHeader() {
 }
 
 void writeValue(double time, double delt) {
-  f1 << std::setw(10) << std::setprecision(4) << time;
-
-  for (const auto& circuit : model::circuits_owned) {
+  // Match buildHeader's model order. Only owners contribute, so the sum
+  // excludes ghost copies without changing any solver state on rank zero.
+  std::vector<double> row;
+  for (const auto& circuit : model::circuits) {
+    std::unordered_set<const Face*> faces;
+    std::unordered_set<const Node*> nodes;
+    for (const auto& face : circuit->faces_owned) faces.insert(face.get());
+    for (const auto& node : circuit->nodes_owned) nodes.insert(node.get());
+    auto nodeValue = [&](const auto& node, const std::string& item) {
+      return nodes.count(node.get()) ? nodeAttributeValue(*node, item) : 0.0;
+    };
     for (const auto& ger : circuit->gers) {
-      writeCell(ger->vflow_gues * ger->ther_gues->rhomass());
+      row.push_back(faces.count(ger.get()) ? ger->vflow_gues * ger->ther_gues->rhomass() : 0.0);
     }
     for (const auto& item : pipe_items) {
-      auto it = pipeAttributeMap.find(item);
+      const auto& value = faceAttributeMap.at(item);
       for (const auto& pipe : circuit->pipes) {
-        writeCell(it != pipeAttributeMap.end() ? it->second(*pipe) : 0.0);
+        // Each rank contributes its share of the whole-pipe mean.
+        double sum = 0.0;
+        for (const auto& face : pipe->faces) {
+          if (faces.count(face.get())) sum += value(*face);
+        }
+        row.push_back(pipe->faces.empty() ? 0.0 : sum / pipe->faces.size());
       }
     }
     for (const auto& item : face_items) {
-      auto it = faceAttributeMap.find(item);
+      const auto& value = faceAttributeMap.at(item);
       for (const auto& face : circuit->faces) {
-        writeCell(it != faceAttributeMap.end() ? it->second(*face) : 0.0);
+        row.push_back(faces.count(face.get()) ? value(*face) : 0.0);
       }
     }
     for (const auto& item : pipe_node_items) {
       for (const auto& pipe : circuit->pipes) {
-        writeCell(pipe->unode ? nodeAttributeValue(*pipe->unode, item) : 0.0);
-        writeCell(pipe->dnode ? nodeAttributeValue(*pipe->dnode, item) : 0.0);
+        row.push_back(nodeValue(pipe->unode, item));
+        row.push_back(nodeValue(pipe->dnode, item));
       }
     }
     for (const auto& item : node_items) {
-      for (const auto& node : circuit->nodes) {
-        writeCell(nodeAttributeValue(*node, item));
-      }
+      for (const auto& node : circuit->nodes) row.push_back(nodeValue(node, item));
     }
   }
+
+  if (mpi::n_procs > 1) {
+    MPI_Reduce(mpi::rank == 0 ? MPI_IN_PLACE : row.data(), row.data(),
+               static_cast<int>(row.size()), MPI_DOUBLE, MPI_SUM, 0, mpi::intracomm);
+    if (mpi::rank != 0) return;
+  }
+  f1 << std::setw(10) << std::setprecision(4) << time;
+  for (double value : row) writeCell(value);
   for (const auto& calc : Calculate::registry) {
     writeCell(calc->val);
   }

@@ -60,6 +60,7 @@ def main():
     root = Path(mkdtemp(prefix="tutorial6-", dir=Path.cwd()))
     print(f"Results: {root}", flush=True)
     env = dict(os.environ, OPENSD_EXEC=os.path.abspath(exe), OPENSD_VERBOSITY="0",
+               OPENSD_TRANSIENT_OUTPUT="0",
                OPENSD_DT=str(args.dt), OPENSD_END_TIME=str(args.end_time),
                OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
     env.pop("OPENSD_LAGGED_COUPLING", None)

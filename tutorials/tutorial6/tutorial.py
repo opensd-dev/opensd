@@ -130,7 +130,7 @@ settings.run_mode = "transient"
 settings.no_main_iter = 500
 settings.tim_slot = [[float(os.getenv('OPENSD_DT', '1.0')),
                       float(os.getenv('OPENSD_END_TIME', '50.0'))]]
-settings.flag_write = False
+settings.flag_write = os.getenv('OPENSD_TRANSIENT_OUTPUT', '1') != '0'
 settings.export_to_xml()
 
 run_phase(os.getenv('OPENSD_MPI_RANKS', '1'), int(os.getenv('OPENSD_THREADS', '1')))

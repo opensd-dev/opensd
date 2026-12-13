@@ -1,10 +1,11 @@
 //! \file ht_solver.cpp
+//! \brief Solid heat conduction and thermal coupling to fluid circuits.
+//!
+//! Each slab root solves for all of its wall and interior temperatures.
+//! MPI collectives require matching slab order on all ranks. Boundary
+//! buffers list the u side first, then the d side, in wall-node order.
 #include "opensd/ht_solver.h"
 
-// #include <algorithm>
-// #include <cmath>         // For std::isinf and other math functions
-// #include <iostream>
-// #include <iomanip>
 #include <Eigen/Dense>   // For matrix manipulations
 #include <Eigen/Sparse>
 #include <Eigen/SparseCholesky>
@@ -13,37 +14,21 @@
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
-// #include "opensd/vector.h"
 #include "opensd/message_passing.h"
 #include "opensd/simulation.h"
-// #include "opensd/settings.h"
 #include "opensd/timer.h"
 
 #include "opensd/hslab.h"
 #include "opensd/circuit.h"
 #include "opensd/settings.h"
-// #include <numeric>     // For std::accumulate
-// #include <copy>          // For std::copy in Arow and brow
-// #include <petscksp.h>
-// #include <petscsnes.h>
-// #include <fstream>
-// #include <gsl/gsl_errno.h>
-// #include <gsl/gsl_roots.h>
-// #include <cassert>
-// #include <stdexcept>
 
 namespace opensd {
 
   namespace solid {
 
-//==============================================================================
-// Global variables
-//==============================================================================
-
-//==============================================================================
-// Non-member functions
-//==============================================================================
-
+/// Gather fluid temperatures, velocities and material properties on each
+/// slab root before assembly. MPI_SUM copies each face state because only
+/// its owner contributes and all other ranks supply zeros.
 void sync_fluid_state() {
   if (mpi::n_procs <= 1 || model::hslabs.empty()) return;
 
@@ -98,6 +83,8 @@ void sync_fluid_state() {
   simulation::time_hslab_sync.stop();
 }
 
+/// Refresh only the fluid temperatures on slab roots after the fluid solve.
+/// Coupled residuals use these values without reevaluating pipe coefficients.
 void sync_boundary_temperatures() {
   if (mpi::n_procs <= 1 || model::hslabs.empty()) return;
 
@@ -130,52 +117,64 @@ void sync_boundary_temperatures() {
 
 namespace {
 
-void update_hslab_coupling() {
-  for (auto& circuit : model::circuits) {
-    for (auto& pipe : circuit->pipes) {
-      for (auto& face : pipe->faces) face->heat_hslab.clear();
+void update_solid_properties(HSlab& slab) {
+  for (auto& layer : slab.layers) {
+    for (auto& snode : layer->snodes) {
+      snode->ther_gues->update(snode->temp_gues);
+      snode->heat_input = snode->heat_frac * layer->heat_input;
     }
-    for (auto& node : circuit->nodes) node->heat_hslab.clear();
+    for (auto& iface : layer->ifaces) {
+      iface->ther_gues->update();
+      iface->update_temp();
+    }
+    for (auto& jface : layer->jfaces) {
+      jface->ther_gues->update();
+      jface->update_temp();
+    }
   }
+}
 
-  simulation::time_hslab_update.start();
-  for (auto& hslab : model::hslabs) {
-    hslab->dheat_transfer = 0.0;
-    hslab->uheat_transfer = 0.0;
-    for (auto& layer : hslab->layers) {
-      for (auto& snode : layer->snodes) {
-        snode->ther_gues->update(snode->temp_gues);
-        snode->heat_input = snode->heat_frac * layer->heat_input;
-      }
-      for (auto& iface : layer->ifaces) {
-        iface->ther_gues->update();
-        iface->update_temp();
-      }
-      for (auto& jface : layer->jfaces) {
-        jface->ther_gues->update();
-        jface->update_temp();
-      }
+// Stage both sides separately, even when a single node spans the wall.
+// Leave the previous fluid inputs intact until the predictor finishes.
+void update_hslab_coupling(HSlab& slab) {
+  update_solid_properties(slab);
+  auto& rates = slab.boundary_heat_rates;
+  rates.clear();
+  rates.reserve(slab.uwnodes.size() + slab.dwnodes.size());
+  auto evaluate = [&](const auto& nodes, const auto& kind, const auto& value,
+                      const auto& faces) {
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      const auto& node = nodes[i];
+      node->heat_transfer = exec_ht(kind, value, faces, node->Ai, node, i);
+      rates.push_back(node->heat_transfer);
     }
-    for (const auto& snode : hslab->uwnodes) {
-      const int i = snode->u_boundary_index;
-      snode->heat_transfer = exec_ht(hslab->uvar, hslab->uval,
-          hslab->uval1, snode->Ai, snode, i);
-      hslab->uheat_transfer += snode->heat_transfer;
+  };
+  evaluate(slab.uwnodes, slab.uvar, slab.uval, slab.uval1);
+  evaluate(slab.dwnodes, slab.dvar, slab.dval, slab.dval1);
+}
+
+void publish_heat_rates(HSlab& slab) {
+  size_t j = 0;
+  auto publish = [&](const auto& nodes, const auto& kind, const auto& faces) {
+    double total = 0.0;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      const double rate = slab.boundary_heat_rates[j++];
+      nodes[i]->heat_transfer = rate;
+      total += rate;
+      if (kind == "pipe") faces[i]->heat_hslab.push_back(rate);
     }
-    for (const auto& snode : hslab->dwnodes) {
-      const int i = snode->d_boundary_index;
-      snode->heat_transfer = exec_ht(hslab->dvar, hslab->dval,
-          hslab->dval1, snode->Ai, snode, i);
-      hslab->dheat_transfer += snode->heat_transfer;
-    }
-  }
-  simulation::time_hslab_update.stop();
+    return total;
+  };
+  slab.uheat_transfer = publish(slab.uwnodes, slab.uvar, slab.uval1);
+  slab.dheat_transfer = publish(slab.dwnodes, slab.dvar, slab.dval1);
 }
 
 } // namespace
 
+/// Publish owner results in model order. All ranks must enter the same
+/// broadcasts, including ranks without any local slabs.
 void sync_solid_state() {
-  if (mpi::n_procs <= 1 || model::hslabs.empty()) return;
+  if (model::hslabs.empty()) return;
 
   simulation::time_hslab_sync.start();
   for (auto& circuit : model::circuits) {
@@ -185,6 +184,10 @@ void sync_solid_state() {
     for (auto& node : circuit->nodes) node->heat_hslab.clear();
   }
   for (auto& hslab : model::hslabs) {
+    if (mpi::n_procs == 1) {
+      publish_heat_rates(*hslab);
+      continue;
+    }
     int n = 0;
     for (auto& layer : hslab->layers) n += layer->nnodes;
     n *= hslab->ninc;
@@ -210,91 +213,34 @@ void sync_solid_state() {
           snode->htc = htc_values[i];
         }
       }
+      update_solid_properties(*hslab);
     }
 
-    const size_t boundary_count = hslab->uwnodes.size() + hslab->dwnodes.size();
-    std::vector<double> heat_transfer(boundary_count, 0.0);
-    if (mpi::rank == hslab->root_world_rank) {
-      size_t j = 0;
-      for (const auto& snode : hslab->uwnodes) heat_transfer[j++] = snode->heat_transfer;
-      for (const auto& snode : hslab->dwnodes) heat_transfer[j++] = snode->heat_transfer;
-    }
-    MPI_Bcast(heat_transfer.data(), static_cast<int>(heat_transfer.size()),
-              MPI_DOUBLE, hslab->root_world_rank, mpi::intracomm);
-    size_t j = 0;
-    for (size_t k = 0; k < hslab->uwnodes.size(); ++k) {
-      hslab->uwnodes[k]->heat_transfer = heat_transfer[j];
-      hslab->uval1[k]->heat_hslab.push_back(heat_transfer[j++]);
-    }
-    for (size_t k = 0; k < hslab->dwnodes.size(); ++k) {
-      hslab->dwnodes[k]->heat_transfer = heat_transfer[j];
-      hslab->dval1[k]->heat_hslab.push_back(heat_transfer[j++]);
-    }
+    auto& rates = hslab->boundary_heat_rates;
+    rates.resize(hslab->uwnodes.size() + hslab->dwnodes.size());
+    MPI_Bcast(rates.data(), static_cast<int>(rates.size()), MPI_DOUBLE,
+              hslab->root_world_rank, mpi::intracomm);
+    publish_heat_rates(*hslab);
   }
   simulation::time_hslab_sync.stop();
 }
 
+/// Solve one linearized energy balance per slab and update temperature guesses.
+///
+/// alpha_heat weights current conduction, heat sources and boundary terms.
+/// The remaining weight uses the previous time level. For transient solves,
+/// delt is the time step used in the thermal storage term. The time and
+/// main_iter arguments are currently unused.
+///
+/// With synchronize enabled, publish the solution immediately. Otherwise
+/// call sync_solid_state() collectively after the fluid predictor.
 void exec_energy(double time, double delt, bool trans_sim, double alpha_heat,
                  int main_iter, bool synchronize) {
 
   simulation::time_solid_energy.start();
 
-// Assumptions:
-// - Classes/types: comp::Circuit, vof_comp::Circuit, HTcomp::HSlab, Layer, Node, Face, Iface, Jface, Therm (with methods conductivity(), cpmass(), rhomass(), update(...))
-// - Helper functions available in your codebase: exec_htreg(...), exec_bc(...), exec_ht(...)
-// - Fields/methods used mirror your Python names (adjust if different).
-// - Use -> for pointer access (user preference).
+  for (auto& hslab : model::hslabs_owned) {
 
-  for (auto& hslab : model::hslabs) {
-
-    if (!synchronize && mpi::rank != hslab->root_world_rank) continue;
-
-  //   if (!trans_sim && HSlab->solveSS == false) continue;
-
-  //   const double relax_spl_nb = 0.6;
-  //   const double relax_nb_pd   = 0.5;
-  //   const double relax_pd_spv  = 0.6;
-  //
-  //   // u-side (upper) regression if pipe and circuit.flag_tp
-  //   if ((HSlab->uvar == "pipe" || HSlab->uvar == "pipenl") && HSlab->ucomp->circuit.flag_tp) {
-  //     auto inds = exec_htreg(HSlab->uflg_spl_nb,
-  //                            HSlab->uflg_nb_pd,
-  //                            HSlab->uflg_pd_spv,
-  //                            HSlab->uind_spl_nb,
-  //                            HSlab->uind_nb_pd,
-  //                            HSlab->uind_pd_spv,
-  //                            HSlab->uval,
-  //                            HSlab->uwnodes);
-  //     // exec_htreg assumed to return a tuple/struct of three doubles/ints; adapt if different.
-  //     double ind_spl_nb = inds.ind_spl_nb;
-  //     double ind_nb_pd  = inds.ind_nb_pd;
-  //     double ind_pd_spv = inds.ind_pd_spv;
-  //
-  //     HSlab->uind_spl_nb  = ind_spl_nb * relax_spl_nb + HSlab->uind_spl_nb * (1.0 - relax_spl_nb);
-  //     HSlab->uind_nb_pd   = ind_nb_pd  * relax_nb_pd   + HSlab->uind_nb_pd  * (1.0 - relax_nb_pd);
-  //     HSlab->uind_pd_spv  = ind_pd_spv * relax_pd_spv  + HSlab->uind_pd_spv * (1.0 - relax_pd_spv);
-  //   }
-  //
-  //   // d-side (down) regression
-  //   if ((HSlab->dvar == "pipe" || HSlab->dvar == "pipenl") && HSlab->dcomp->circuit.flag_tp) {
-  //     auto inds = exec_htreg(HSlab->dflg_spl_nb,
-  //                            HSlab->dflg_nb_pd,
-  //                            HSlab->dflg_pd_spv,
-  //                            HSlab->dind_spl_nb,
-  //                            HSlab->dind_nb_pd,
-  //                            HSlab->dind_pd_spv,
-  //                            HSlab->dval,
-  //                            HSlab->dwnodes);
-  //     double ind_spl_nb = inds.ind_spl_nb;
-  //     double ind_nb_pd  = inds.ind_nb_pd;
-  //     double ind_pd_spv = inds.ind_pd_spv;
-  //
-  //     HSlab->dind_spl_nb = ind_spl_nb * relax_spl_nb + HSlab->dind_spl_nb * (1.0 - relax_spl_nb);
-  //     HSlab->dind_nb_pd  = ind_nb_pd  * relax_nb_pd  + HSlab->dind_nb_pd  * (1.0 - relax_nb_pd);
-  //     HSlab->dind_pd_spv = ind_pd_spv * relax_pd_spv + HSlab->dind_pd_spv * (1.0 - relax_pd_spv);
-  //   }
-
-    // Build system size n
     int n = 0;
     for (auto &layer : hslab->layers) n += layer->nnodes;
     n *= hslab->ninc;
@@ -302,8 +248,10 @@ void exec_energy(double time, double delt, bool trans_sim, double alpha_heat,
 
     Eigen::VectorXd tempVec = Eigen::VectorXd::Zero(n);
     int i = -1;
-    if (mpi::rank == hslab->root_world_rank) {
+    {
       simulation::time_hslab_assembly.start();
+      // Compute one coefficient per wall node before assembly. A Python
+      // batch callback must return results in the same order as the faces.
       auto pipe_htc = [](const std::string& bvar, const Input& bval,
                          const vector<std::shared_ptr<Face>>& faces,
                          const vector<std::shared_ptr<SNode>>& wall_nodes) {
@@ -347,6 +295,9 @@ void exec_energy(double time, double delt, bool trans_sim, double alpha_heat,
                                  hslab->uval1, hslab->uwnodes);
       const auto dhtc = pipe_htc(hslab->dvar, hslab->dval,
                                  hslab->dval1, hslab->dwnodes);
+      // Cache the five-point stencil, rebuilding its values on every solve.
+      // East/west neighbors are ninc entries apart. North/south neighbors
+      // are adjacent within each group of ninc and cannot wrap across groups.
       struct MatrixCache {
         int ninc = 0;
         Eigen::SparseMatrix<double> matrix;
@@ -379,8 +330,10 @@ void exec_energy(double time, double delt, bool trans_sim, double alpha_heat,
       for (auto &layer : hslab->layers) {
         for (auto &node : layer->snodes) {
           ++i;
+          // For each face, split conductance between the implicit matrix
+          // (+G on the diagonal, -G at the neighbor) and the old heat
+          // inflow on the right-hand side.
           double diagonal = 0.0;
-        // East face
         if (node->eface != nullptr) {
           double aE  = alpha_heat * node->eface->A * node->eface->ther_gues->conductivity() / node->eface->delx;
           double aE0 = (1.0 - alpha_heat) * node->eface->A * node->eface->ther_old->conductivity() / node->eface->delx;
@@ -390,7 +343,6 @@ void exec_energy(double time, double delt, bool trans_sim, double alpha_heat,
           diagonal += aE;
         }
   
-        // West face
         if (node->wface != nullptr) {
           double aW  = alpha_heat * node->wface->A * node->wface->ther_gues->conductivity() / node->wface->delx;
           double aW0 = (1.0 - alpha_heat) * node->wface->A * node->wface->ther_old->conductivity() / node->wface->delx;
@@ -400,7 +352,6 @@ void exec_energy(double time, double delt, bool trans_sim, double alpha_heat,
           diagonal += aW;
         }
   
-        // North face
         if (node->nface != nullptr) {
           double aN  = alpha_heat * node->nface->A * node->nface->ther_gues->conductivity() / layer->dely;
           double aN0 = (1.0 - alpha_heat) * node->nface->A * node->nface->ther_old->conductivity() / layer->dely;
@@ -410,7 +361,6 @@ void exec_energy(double time, double delt, bool trans_sim, double alpha_heat,
           diagonal += aN;
         }
   
-        // South face
         if (node->sface != nullptr) {
           double aS  = alpha_heat * node->sface->A * node->sface->ther_gues->conductivity() / layer->dely;
           double aS0 = (1.0 - alpha_heat) * node->sface->A * node->sface->ther_old->conductivity() / layer->dely;
@@ -420,14 +370,16 @@ void exec_energy(double time, double delt, bool trans_sim, double alpha_heat,
           diagonal += aS;
         }
 
-        // Heat input and transient contribution
         b(i) = b(i) + alpha_heat * node->heat_input + (1.0 - alpha_heat) * node->heat_input_old;
+        // Storage uses the old heat capacity on the right-hand side
+        // and the current estimate on the diagonal.
         if (trans_sim) {
           b(i) = b(i) + node->ther_old->cpmass() * node->ther_old->rhomass() * node->vol / delt * node->temp_old;
           diagonal += node->ther_gues->cpmass() * node->ther_gues->rhomass() * node->vol / delt;
         }
   
-        // Boundary conditions (uwnodes)
+        // The stored heat rate is positive outward, so subtract its
+        // old-time contribution from the energy entering the solid.
         if (node->u_boundary_index >= 0) {
           const int bc_index = node->u_boundary_index;
           const double* htc = uhtc.empty() ? nullptr : &uhtc[bc_index];
@@ -436,7 +388,6 @@ void exec_energy(double time, double delt, bool trans_sim, double alpha_heat,
           diagonal += alpha_heat * Ainc;
         }
 
-        // Boundary conditions (dwnodes) - note Python used i-n+HSlab.ninc index for bc call
         if (node->d_boundary_index >= 0) {
           const int bc_index = node->d_boundary_index;
           const double* htc = dhtc.empty() ? nullptr : &dhtc[bc_index];
@@ -453,6 +404,8 @@ void exec_energy(double time, double delt, bool trans_sim, double alpha_heat,
       // matrix here preserves axial couplings when they are enabled.
       simulation::time_hslab_solve.start();
       using LDLT = Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>>;
+      // Reuse symbolic analysis but refactor the current coefficients.
+      // If factorization fails, try sparse LU and finally dense QR.
       struct LDLTCache {
         int rows = 0;
         Eigen::Index nonzeros = 0;
@@ -482,50 +435,30 @@ void exec_energy(double time, double delt, bool trans_sim, double alpha_heat,
       simulation::time_hslab_solve.stop();
     }
 
-    if (synchronize) {
-      simulation::time_hslab_sync.start();
-      MPI_Bcast(tempVec.data(), n, MPI_DOUBLE, hslab->root_world_rank,
-                mpi::intracomm);
-      std::vector<double> htc_values(n, 0.0);
-      i = -1;
-      for (auto& layer : hslab->layers) {
-        for (auto& snode : layer->snodes) htc_values[++i] = snode->htc;
-      }
-      MPI_Bcast(htc_values.data(), n, MPI_DOUBLE, hslab->root_world_rank,
-                mpi::intracomm);
-      if (mpi::rank != hslab->root_world_rank) {
-        i = -1;
-        for (auto& layer : hslab->layers) {
-          for (auto& snode : layer->snodes) snode->htc = htc_values[++i];
-        }
-      }
-      simulation::time_hslab_sync.stop();
-    }
-
-    // Assign temp_gues back to nodes (with relaxation where applied)
     simulation::time_hslab_update.start();
     i = -1;
     for (auto& layer : hslab->layers) {
       for (auto& snode : layer->snodes) {
         snode->temp_gues = tempVec(++i);
-        // std::cout<<snode->identifier<< " " << snode->temp_gues<<std::endl;
       }
     }
+    update_hslab_coupling(*hslab);
     simulation::time_hslab_update.stop();
-  } // end first pass over HSlabs
-
-  bool owns_hslab_root = false;
-  for (const auto& hslab : model::hslabs_owned) {
-    owns_hslab_root = owns_hslab_root || hslab->rank_in_comm == 0;
   }
-  if (synchronize || owns_hslab_root) update_hslab_coupling();
+
+  if (synchronize) sync_solid_state();
 
   simulation::time_solid_energy.stop();
   
 }
 
-
-// Return (Ainc, binc)
+/// Linearize heat entering the wall as binc - Ainc * T_wall.
+/// Return (Ainc, binc) before time weighting. A is the boundary area.
+///
+/// hflux prescribes inward flux scaled by AFF. conv uses the ambient
+/// temperature. pipe uses the static temperature of bval1[bound_ind]
+/// and saves the supplied or evaluated coefficient for exec_ht().
+/// node and pipenl are placeholders and contribute zero.
 std::pair<double, double>
 exec_bc(const std::string& bvar,
         const Input& bval,
@@ -545,38 +478,21 @@ exec_bc(const std::string& bvar,
   }
   else if (bvar == "conv") {
 
-    // bval[0] = h, bval[1] = Tf
     binc = A * eval(bval) * settings::T_ambient;
     Ainc = eval(bval) * A;
 
   }
   else if (bvar == "node") {
 
-    // auto* flow_node = bval[1];
-    // double h = calc_value(bval[0], flow_node, wall_node);
-
-    // double relax = 1.0;
-    // wall_node->htc = relax * h + (1.0 - relax) * wall_node->htc;
-
-    // double Tf = flow_node->stemp_gues;
-    // double hA = wall_node->htc * A;
-
-    // binc = hA * Tf;
-    // Ainc = hA;
-
   }
   else if (bvar == "pipe" || bvar == "pipenl") {
 
     auto flow_elem = bval1[bound_ind];
-    // double h = 0.0;
 
     if (bvar == "pipe") {
 
-      // h = calc_value(bval[0], flow_elem, wall_node);
       double h = pipe_htc ? *pipe_htc : eval(bval, flow_elem, wall_node.get());
 
-      // double relax = 1.0;
-      // wall_node->htc = relax * h + (1.0 - relax) * wall_node->htc;
 	  wall_node->htc = h;
 
       double Tf = flow_elem->stemp_gues;
@@ -587,20 +503,6 @@ exec_bc(const std::string& bvar,
 
     }
     else if (bvar == "pipenl") {
-
-      // // bval[0] returns (Sc, Sp, h)
-      // auto tup = bval[0](flow_elem, wall_node);
-
-      // double Sc = std::get<0>(tup);
-      // double Sp = std::get<1>(tup);
-      // double h  = std::get<2>(tup);
-
-      // wall_node->htc = h;   // for plotting only
-      // wall_node->Sp  = Sp;
-      // wall_node->Sc  = Sc;
-
-      // binc = Sc * A;
-      // Ainc = -Sp * A;
     }
 
   }
@@ -611,7 +513,10 @@ exec_bc(const std::string& bvar,
   return {Ainc, binc};
 }
 
-
+/// Return the heat rate leaving the solid, opposite to the inflow in exec_bc().
+/// For pipe coupling, average the new rate with the previous wall estimate
+/// before publication to the corresponding fluid face. Ambient
+/// convection and prescribed flux are unrelaxed. node and pipenl return zero.
 double exec_ht(const std::string& bvar,
                const Input& bval,
                const vector<std::shared_ptr<Face>>& bval1,
@@ -631,13 +536,7 @@ double exec_ht(const std::string& bvar,
             double Tf = flow_elem->stemp_gues;
             double hA = h * A;
             heat_transfer = relax * (wall_node->temp_gues - Tf) * hA + (1.0 - relax) * wall_node->heat_transfer;
-            flow_elem->heat_hslab.push_back(heat_transfer);
 
-    //     } else if (bvar == "pipenl") {
-    //         double Sc = wall_node->Sc;
-    //         double Sp = wall_node->Sp;
-    //         heat_transfer = relax * (-wall_node->temp_gues * Sp - Sc) * A + (1.0 - relax) * wall_node->heat_transfer;
-    //         flow_elem->heat_hslab.push_back(heat_transfer);
         }
 
     } else if (bvar == "conv") {
@@ -648,14 +547,6 @@ double exec_ht(const std::string& bvar,
         heat_transfer = -eval(bval) * A * wall_node->AFF;
 
     } else if (bvar == "node") {
-    //     SNode* flow_node = std::any_cast<SNode*>(bval[1]);
-    //     double h = wall_node->htc;
-    //     double hA = h * A;
-    //     double Tw = wall_node->temp_gues;
-    //     double Tf = flow_node->stemp_gues;
-    //     heat_transfer = relax * (Tw - Tf) * hA + (1.0 - relax) * wall_node->heat_transfer;
-    //     flow_node->heat_hslab.push_back(heat_transfer);
-    //
     } else {
         std::cerr << "unknown option in heat transfer. stopping" << std::endl;
         std::exit(EXIT_FAILURE);

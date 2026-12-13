@@ -4,102 +4,120 @@
 Parallelization
 ===============
 
-This section describes the parallelization strategy used in the solver. The implementation is designed to scale from desktop computers to workstations and compute clusters. While many problems of interest are small enough to be executed on a desktop, larger cases (full plant integrated/coupled simulations, etc.) require the computational power of multi-node clusters. To support this range, a hybrid MPI+OpenMP approach is employed.
+OpenSD distributes flow circuits and heat slabs among MPI processes (ranks).
+Within each rank, OpenMP threads can evaluate independent face momentum
+equations and update owned nodes and faces. The pressure correction couples
+the nodes of a circuit, so all ranks assigned to that circuit participate in
+the linear solve. For run-time settings, see :ref:`usersguide_parallel`.
 
 Domain Decomposition
 ====================
-A plant model may comprise multiple flow circuits and heat slabs. The overall domain decomposition is carried out in two stages.
 
-#. **Model decomposition.**
-   The total number of MPI ranks is first distributed among the circuits and heat slabs in the model. Each heat slab is treated as one circuit-like unit at this stage. The allocation is weighted according to circuit and heat slab workload. By default, a solid node is assigned the same weight as a fluid node (see :envvar:`OPENSD_SOLID_NODE_WEIGHT`). Larger circuits receive proportionally more ranks, while smaller circuits may share a rank. For each circuit, a dedicated MPI communicator is created using ``MPI_Comm_Split``.
+OpenSD distributes work in two stages.
 
-#. **Circuit decomposition.**
-   Only a circuit assigned more than one rank requires internal decomposition. A multi-rank flow circuit is partitioned using METIS :cite:`metis2013`. A circuit assigned one rank remains intact, avoiding unnecessary partition boundaries and communication. OpenSD keeps each heat slab on one rank to preserve its complete solid-energy system, including axial conduction. After partitioning a flow circuit, each face is assigned to the same rank as its upstream node. Ghost nodes and faces are then identified at partition boundaries and created during initialization.
+#. **Allocate ranks to components.** Each fluid node contributes one unit of
+   work. Each solid node contributes one unit by default, adjustable through
+   :envvar:`OPENSD_SOLID_NODE_WEIGHT`. Larger circuits can receive several
+   ranks, and smaller components can share a rank. Each heat slab stays on
+   one rank so that its energy balance includes all axial conduction terms.
+   OpenSD redistributes any excess slab ranks to the flow circuits, assigning
+   each available rank to the circuit with the most work per assigned rank.
 
-This hierarchical strategy allows the solver to adapt naturally to different problem sizes and processor counts. A single circuit may span multiple MPI ranks, while multiple circuits may be mapped onto different subsets of ranks or even share the same rank when the number of circuits exceeds the number of available processes.
+#. **Partition each flow circuit.** OpenSD creates a communicator for each
+   circuit with ``MPI_Comm_split``. A single-rank circuit remains intact.
+   For a circuit spanning several ranks, METIS :cite:`metis2013` partitions
+   the graph of nodes and connecting faces to balance the work and limit
+   the number of connections crossing partition boundaries.
 
+Each node has one owner. A face belongs to the rank that owns its upstream
+node in the circuit connectivity. A **ghost** is a local copy of a node or
+face owned by another rank and needed for a local calculation.
 
-
-
+For example, suppose a face connects an upstream node on rank A to a
+downstream node on rank B. Rank A computes the face flow rate. Rank B
+needs that rate for the downstream mass balance, so it keeps a ghost copy
+of the face. In turn, rank A needs the downstream pressure correction to
+correct the face flow rate. These two dependencies determine the order of
+the exchanges below.
 
 .. _data-communication-computation:
 
 Data Communication and Computation
-----------------------------------
+==================================
 
-The steps of the algorithm in each time step for each circuit in the transient simulation in the parallel version are shown in :numref:`alg-transient-parallel`. All MPI ranks participate in the initialization phase, which includes reading the circuit geometry and simulation settings and allocating work. Steps 1, 2, and 3 are carried out by each rank for their owned nodes and faces. The node and face values are communicated whenever required during the steps described in the algorithm using standard PETSc calls (``VecGetArray``/``VecRestoreArray``, ``VecGetArrayRead``/``VecRestoreArrayRead``, ``VecGhostUpdateBegin``/``VecGhostUpdateEnd``, etc.).
-
-In Step 4, each rank computes the preliminary flow rates and the coefficients only in their owned faces. Then their values are communicated to the ghost faces, as these values from the connecting ghost faces are required to compute pressure correction in the next Step 5. In Step 5, each rank first computes the elements of the global matrix :math:`A` and vector :math:`b` of Equation :eq:`eqn-pc`, populates and assembles them. Then, the assembled system is solved for pressure correction using the PETSc function ``KSPSolve``. The pressure correction values are then communicated to the ghost nodes as they are required in the next Step 6.
-
-In Step 6, each rank updates the flow rates in their owned faces, then communicates these values to the ghost faces. Similarly, the values of pressure and velocity are updated in the owned nodes. The density value is computed (using the EOS) in the owned nodes. While pressure and velocity are communicated to the ghost nodes (as ghost node pressures are required in Step 4 of the next iteration), density is again computed in the ghost nodes using the updated static pressure and enthalpy values. Then the face quantities are computed in all owned faces, and the density value is communicated to the ghost faces.
-
-In Step 7, each rank first checks convergence in their owned nodes and faces. Then, the rank convergence is communicated (using ``MPI_Allreduce``) across ranks to obtain global convergence. The whole process is repeated by all the ranks until global convergence is obtained. Once overall convergence is achieved, the converged values are updated for the next time step in both owned and ghost faces and nodes, and the program will be terminated.
+PETSc exchanges data between owners and ghosts within a circuit through
+``VecGhostUpdateBegin`` and ``VecGhostUpdateEnd``. Fluid–solid coupling and
+convergence checks span the model because a slab and its adjoining fluid
+faces can belong to different circuit communicators.
 
 .. _alg-transient-parallel:
 
-.. rubric:: Algorithm: Transient calculation algorithm in parallel
+Flow iteration
+--------------
 
-Given a project with nodes and elements, partition them using METIS, and assign ownership of nodes and faces to each MPI rank.
+At the start of a time step, the solver uses estimates of enthalpy,
+pressure and density. Each coupled iteration first brings the mass and
+momentum equations to convergence.
 
-* *Step 1.* Assume preliminary enthalpy :math:`\bar{h}` for all owned nodes.
-* *Step 2.* Assume preliminary pressure :math:`\bar{p_0}` for all owned nodes.
-* *Step 3.* Assume preliminary density :math:`\bar{\rho}` for all owned nodes.
-* *Step 4.* Compute preliminary flow rate :math:`\bar{Q}` using Equation :eq:`eqn-momentum-disc`.
+#. **Predict face flow rates.** Each rank solves the momentum equations for
+   its owned faces and exchanges the preliminary flow rates and linearized
+   coefficients with ranks that hold ghost copies of those faces.
 
-  a. Compute :math:`\bar{Q}`, :math:`a_j^{+}`, :math:`a_j^{-}` for all owned faces.
-  b. Communicate :math:`\bar{Q}`, :math:`a_j^{+}`, :math:`a_j^{-}` for all ghost faces.
+#. **Solve for pressure corrections.** Each rank assembles the rows of
+   :math:`A p'_0 = b` for its owned nodes using contributions from all
+   incident faces. PETSc solves the distributed system with ``KSPSolve``.
+   The ranks then exchange the nodal corrections :math:`p'_0`.
 
-* *Step 5.* Compute pressure correction :math:`p'_0` using Equation :eq:`eqn-pc`.
+#. **Correct the flow field.** Face owners correct the flow rates and
+   refresh ghost faces. Node owners update pressure, velocity and density.
+   Each rank uses the exchanged velocity and pressure correction to update
+   its ghost nodes and recomputes their density from the equation of state.
+   Face owners then update face properties and exchange face densities.
 
-  a. Compute global matrix and vector elements for the owned nodes and assemble.
-  b. Solve the assembled system.
-  c. Communicate :math:`p'_0` for all ghost nodes.
+#. **Test flow convergence.** Each rank evaluates mass and momentum
+   residuals on its owned entities. An ``MPI_Allreduce`` takes the maximum
+   of each residual across all ranks. If either maximum exceeds or equals
+   the flow tolerance, all ranks repeat the flow iteration.
 
-* *Step 6.* Update pressure :math:`p_0`, flow rate :math:`Q` using Equation :eq:`eqn-update` and compute density :math:`\rho` using the EOS.
+When the temperature solve is disabled, flow convergence completes the
+iteration. Otherwise, the solver proceeds to the energy equations.
 
-  a. Update :math:`Q` in owned faces.
-  b. Communicate :math:`Q` for all ghost faces.
-  c. Update :math:`p_0`, :math:`V` for all owned nodes.
-  d. Compute :math:`\rho` for all owned nodes.
-  e. Communicate :math:`V`, :math:`p_0` for all ghost nodes.
-  f. Compute :math:`\rho` for all ghost nodes.
-  g. Compute quantities for all owned faces.
-  h. Communicate :math:`\rho` for all ghost faces.
+Fluid–solid energy coupling
+---------------------------
 
-* *Step 7.* Check convergence of mass and momentum equations.
+For each slab, the fluid face owners supply static temperature, velocity,
+density, specific heat and thermal conductivity to the slab owner through
+``MPI_Reduce``. Only the owner of each face contributes to its entry in the
+sum. The slab owner uses these values to evaluate the pipe heat-transfer
+coefficients and solve the solid energy balance :eq:`solid_discrete`.
 
-  a. Check for all owned nodes and faces.
-  b. Communicate convergence for all ranks.
+In a **multi-rank transient** calculation, the following sequence allows
+the fluid and solid solves to overlap.
 
-  **If converged:**
+#. **Predict.** While slab owners solve for solid temperatures, fluid ranks
+   solve for enthalpy using the previous interface heat rates.
+#. **Exchange.** Each slab owner broadcasts the new solid temperatures,
+   heat-transfer coefficients and wall heat rates with ``MPI_Bcast``.
+   Each rank rebuilds the heat inputs for its fluid faces.
+#. **Correct.** Fluid ranks solve the enthalpy equation again with the
+   updated heat rates. Setting :envvar:`OPENSD_LAGGED_COUPLING` skips this
+   second solve. The new heat rates then enter the next fluid iteration.
 
-  * *Step 8.* Compute temperature :math:`T` in all solid nodes using Equation :eq:`eqn-solid-energy-disc`.
-    In a multirank transient with temperature solving enabled, the HSLAB owner
-    solves the solid energy system while fluid ranks compute an energy predictor
-    using the previous interface state. The HSLAB owner then broadcasts the new
-    wall temperatures and heat-transfer coefficients.
-  * *Step 9.* Compute enthalpy :math:`h_0` in all fluid nodes using Equation :eq:`eqn-energy-disc`.
-    In the predictor–corrector path, this step corrects the predictor using the
-    updated wall state. Setting :envvar:`OPENSD_LAGGED_COUPLING` skips the correction.
-  
-    a. Compute global matrix and vector elements for the owned nodes and assemble.
-    b. Solve the assembled system.
-    c. Communicate :math:`h_0` for all ghost nodes.
-  
-  * *Step 10.* Check convergence of mass, momentum, and energy equations (fluid and solid).
+For **steady-state or single-rank** calculations, the solver updates the
+solid temperatures and wall heat rates before a single fluid energy solve.
+In either sequence, the fluid energy solve uses PETSc to assemble and solve
+the circuit system and refresh ghost enthalpies.
 
-    - **If converged:** **Stop.**
+Coupled convergence
+-------------------
 
-      i. Update quantities in owned and ghost nodes.
-      ii. Update quantities in owned faces.
-      iii. Update :math:`Q`, :math:`\rho` in ghost faces.
-
-    - **Else:** repeat from Step 1.
-
-  **Else:** repeat from Step 2.
-
-
-
+After the fluid energy solve, face owners return updated static temperatures
+to the slab owners for the residual calculation. A model-wide
+``MPI_Allreduce`` computes a separate maximum for mass, momentum, fluid energy
+and solid energy. All four maxima must fall below their respective tolerances.
+Otherwise, all ranks return to the :ref:`flow iteration <alg-transient-parallel>`
+with the updated thermal state. On convergence, the solver accepts the
+current state and advances to the next time step in a transient calculation.
 
 .. bibliography::
    :style: unsrt

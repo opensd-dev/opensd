@@ -61,6 +61,7 @@ public:
   double mean_ht;
   double uheat_transfer;
   double dheat_transfer;
+  vector<double> boundary_heat_rates; //!< Pending wall rates, u side then d side.
   // double eps_h;
   // double eps_p;
   vector<std::shared_ptr<Layer>> layers;

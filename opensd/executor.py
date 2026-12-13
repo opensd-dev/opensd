@@ -1,6 +1,9 @@
 from numbers import Integral
 import os
+from pathlib import Path
+import shutil
 import subprocess
+import sys
 
 def _process_CLI_arguments(opensd_exec='opensd', mpi_args=None, petsc_args = None, threads = None):
     """Converts user-readable flags in to command-line arguments to be run with
@@ -42,9 +45,14 @@ def _process_CLI_arguments(opensd_exec='opensd', mpi_args=None, petsc_args = Non
 def _run(args, output, cwd, opensd_exec='opensd'):
     env = os.environ.copy()
     python_paths = [os.path.abspath(cwd)]
-    exec_dir = os.path.dirname(os.path.abspath(opensd_exec))
-    if exec_dir:
-        python_paths.append(exec_dir)
+    # CMake builds bindings beside the solver and installs them under its prefix.
+    exec_dir = Path(shutil.which(opensd_exec) or opensd_exec).resolve().parent
+    python_paths.append(str(exec_dir))
+    if exec_dir.name == "bin":
+        version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        site_dir = exec_dir.parent / "lib" / version / "site-packages"
+        if (site_dir / "bindings.so").is_file():
+            python_paths.append(str(site_dir))
     existing_pythonpath = env.get('PYTHONPATH')
     if existing_pythonpath:
         python_paths.append(existing_pythonpath)
