@@ -647,11 +647,10 @@ Allocation allocate_circuits(int P, const std::vector<long long>& work) {
   return alloc;
 }
 
-//! Assign ranks to flow circuits and HSLABs, then partition multi-rank
-//! flow circuits and initialize their PETSc matrices and ghost vectors.
-void calculate_work()
-{	
+namespace {
 
+Allocation allocate_component_ranks()
+{
   // Index flow circuits first, then HSLABs. Use one unit of work per fluid
   // node and OPENSD_SOLID_NODE_WEIGHT units per solid node (default 1).
   std::vector<long long> work;
@@ -659,7 +658,7 @@ void calculate_work()
   for (auto& c : model::circuits) {
     work.push_back(static_cast<long long>(c->nodes.size()));
   }
-  
+
   double solid_node_weight = 1.0;
   if (const char* value = std::getenv("OPENSD_SOLID_NODE_WEIGHT")) {
     solid_node_weight = std::max(0.01, std::atof(value));
@@ -672,12 +671,11 @@ void calculate_work()
     work.push_back(std::max(1LL, static_cast<long long>(
         std::llround(solid_node_weight * solid_nodes))));
   }
-  
-  // allocate
+
   Allocation alloc = allocate_circuits(mpi::n_procs, work);
   auto& ranks_for_c = alloc.ranks_for_c;
   auto& start       = alloc.start;
-  
+
   // Keep each HSLAB's complete solid-energy system on one rank, including axial
   // conduction. Redistribute any excess HSLAB ranks among the flow circuits.
   int excess_ranks = 0;
@@ -700,44 +698,43 @@ void calculate_work()
     for (size_t i = 1; i < start.size(); ++i)
       start[i] = start[i - 1] + ranks_for_c[i - 1];
   }
-  
-  
-  model::circuits_owned.clear();
-  model::hslabs_owned.clear();
+  return alloc;
+}
 
+void assign_circuits_to_ranks(const Allocation& alloc)
+{
   for (size_t cidx = 0; cidx < model::circuits.size(); ++cidx) {
     auto& circuit = model::circuits[cidx];
-    // std::cout << circuit->identifier << std::endl;
 
     int world_rank = mpi::rank; // 0..P-1
     int color = MPI_UNDEFINED;
     int key   = 0;
-    
-    int lo = start[cidx];
-    int hi = start[cidx] + ranks_for_c[cidx];
+
+    int lo = alloc.start[cidx];
+    int hi = alloc.start[cidx] + alloc.ranks_for_c[cidx];
     if (world_rank >= lo && world_rank < hi) {
       color = (int)cidx;                  // one color per circuit
       key   = world_rank - lo;         // rank inside that circuit
     }
-    
+
     MPI_Comm circuit_comm = MPI_COMM_NULL;
     MPI_Comm_split(mpi::intracomm, color, key, &circuit_comm);
-    
+
     if (settings::verbosity >= 6) {
-    std::cout << "Rank " << world_rank
-              << " checking circuit " << circuit->identifier
-              << " lo=" << lo << " hi=" << hi
-              << " color=" << color << " key=" << key
-              << std::endl;
+      std::cout << "Rank " << world_rank
+                << " checking circuit " << circuit->identifier
+                << " lo=" << lo << " hi=" << hi
+                << " color=" << color << " key=" << key
+                << std::endl;
     }
-    
+
     // if this process is NOT part of this circuit, skip it entirely
     if (circuit_comm == MPI_COMM_NULL) {
       // Remember to set these so other code knows this process doesn't participate.
       circuit->comm = MPI_COMM_NULL;
       continue;
     }
-    
+
     // store communicator and local rank/size
     circuit->comm = circuit_comm;
     int cir_rank=-1, cir_size=-1;
@@ -745,23 +742,26 @@ void calculate_work()
     MPI_Comm_size(circuit_comm, &cir_size);
     circuit->rank_in_comm = cir_rank;
     circuit->comm_size    = cir_size;
-    
+
     if (settings::verbosity >= 6) {
-    std::cout << "Global rank " << mpi::rank
-              << " -> Circuit " << circuit->identifier
-              << " | circuit rank: " << circuit->rank_in_comm
-              << " / " << (circuit->comm_size - 1)
-              << " (comm_size=" << circuit->comm_size << ")"
-              << std::endl;
+      std::cout << "Global rank " << mpi::rank
+                << " -> Circuit " << circuit->identifier
+                << " | circuit rank: " << circuit->rank_in_comm
+                << " / " << (circuit->comm_size - 1)
+                << " (comm_size=" << circuit->comm_size << ")"
+                << std::endl;
     }
     model::circuits_owned.push_back(circuit);
   }
+}
 
+void assign_hslabs_to_ranks(const Allocation& alloc)
+{
   for (size_t hidx = 0; hidx < model::hslabs.size(); ++hidx) {
     auto& hslab = model::hslabs[hidx];
     const size_t aidx = model::circuits.size() + hidx;
-    const int lo = start[aidx];
-    const int hi = lo + ranks_for_c[aidx];
+    const int lo = alloc.start[aidx];
+    const int hi = lo + alloc.ranks_for_c[aidx];
     const int color = mpi::rank >= lo && mpi::rank < hi
                         ? static_cast<int>(aidx) : MPI_UNDEFINED;
     MPI_Comm_split(mpi::intracomm, color, mpi::rank - lo, &hslab->comm);
@@ -775,228 +775,201 @@ void calculate_work()
       hslab->comm_size = 0;
     }
   }
+}
 
+using VertexMap = std::unordered_map<std::shared_ptr<Node>, idx_t>;
 
-  for (size_t cidx = 0; cidx < model::circuits.size(); ++cidx) {
-    auto& circuit = model::circuits[cidx];
+std::vector<idx_t> partition_circuit_nodes(const std::shared_ptr<Circuit>& circuit,
+                                           VertexMap& node_to_vertex)
+{
+  const int cir_size = circuit->comm_size;
+  idx_t vertex_count = 0;
+  for (auto& node : circuit->nodes) {
+    node_to_vertex[node] = vertex_count++;
+  }
 
-    MPI_Comm circuit_comm = circuit->comm;
-    int cir_rank = circuit->rank_in_comm;
-    int cir_size = circuit->comm_size;
+  // Adjacency graph (CSR format)
+  std::vector<idx_t> xadj(vertex_count + 1, 0);
 
+  for (auto& face : circuit->faces) {
+    idx_t u = node_to_vertex[face->unode];
+    idx_t v = node_to_vertex[face->dnode];
+    xadj[u + 1]++;
+    xadj[v + 1]++;
+  }
 
-    if (circuit_comm == MPI_COMM_NULL) {
-      continue;
+  // Convert xadj to cumulative sum
+  for (size_t i = 1; i < xadj.size(); ++i) {
+    xadj[i] += xadj[i - 1];
+  }
+
+  std::vector<idx_t> adjncy(xadj.back());
+  std::vector<idx_t> current = xadj;  // track where to insert next neighbor
+
+  for (auto& face : circuit->faces) {
+    idx_t u = node_to_vertex[face->unode];
+    idx_t v = node_to_vertex[face->dnode];
+
+    adjncy[current[u]++] = v;
+    adjncy[current[v]++] = u;
+  }
+
+  idx_t nvtxs = vertex_count;
+  idx_t ncon = 1;
+  idx_t nparts = cir_size;  // Set this to number of partitions
+  std::vector<idx_t> part(vertex_count);  // Output
+
+  idx_t objval;
+  if (nparts > 1) {
+    idx_t options[METIS_NOPTIONS];
+    METIS_SetDefaultOptions(options);
+    options[METIS_OPTION_CONTIG] = 1;
+
+    int status = METIS_PartGraphKway(&nvtxs, &ncon,
+                                     xadj.data(), adjncy.data(),
+                                     NULL, NULL, NULL,
+                                     &nparts, NULL, NULL, options,
+                                     &objval, part.data());
+
+    if (status != METIS_OK) {
+        fatal_error("METIS partitioning failed");
     }
+  } else {
+    // Assign everything to part 0
+    std::fill(part.begin(), part.end(), 0);
+  }
+  return part;
+}
 
-
-    // Build a map from Node* to contiguous METIS vertex ID
-    std::unordered_map<std::shared_ptr<Node>, idx_t> node_to_vertex;
-    std::vector<std::shared_ptr<Node>> vertex_to_node;
-    idx_t vertex_count = 0;
-
-    for (auto& node : circuit->nodes) {
-      node_to_vertex[node] = vertex_count++;
-      vertex_to_node.push_back(node);
-    }
-  
-    // std::cout << "vertex_to_node:\n";
-    // for (size_t i = 0; i < vertex_to_node.size(); ++i)
-    //   std::cout << "  vertex " << i << " -> node " << vertex_to_node[i]->identifier << "\n";
-    
-    // Adjacency graph (CSR format)
-    std::vector<idx_t> xadj(vertex_count + 1, 0);
-    
-    for (auto& face : circuit->faces) {
-      idx_t u = node_to_vertex[face->unode];
-      idx_t v = node_to_vertex[face->dnode];
-      xadj[u + 1]++;
-      xadj[v + 1]++;
-    }
-    
-    // Convert xadj to cumulative sum
-    for (size_t i = 1; i < xadj.size(); ++i) {
-      xadj[i] += xadj[i - 1];
-    }
-    
-    std::vector<idx_t> adjncy(xadj.back());
-    std::vector<idx_t> current = xadj;  // track where to insert next neighbor
-  
-    for (auto& face : circuit->faces) {
-      idx_t u = node_to_vertex[face->unode];
-      idx_t v = node_to_vertex[face->dnode];
-      
-      adjncy[current[u]++] = v;
-      adjncy[current[v]++] = u;
-    }
-  
-/*     std::cout << "xadj:\n";
-    for (size_t i = 0; i < xadj.size(); ++i)
-        std::cout << "  xadj[" << i << "] = " << xadj[i] << "\n";
-    
-    
-    std::cout << "Adjacency list per vertex:\n";
-    for (size_t i = 0; i < vertex_to_node.size(); ++i) {
-        std::cout << "  vertex " << i << " (node " << vertex_to_node[i] << "): ";
-        for (int j = xadj[i]; j < xadj[i + 1]; ++j)
-            std::cout << adjncy[j] << " ";
-        std::cout << "\n";
-    }
-    
-    for (idx_t i = 0; i < vertex_count; ++i) {
-        for (idx_t j = xadj[i]; j < xadj[i+1]; ++j) {
-            std::cout << "Edge: " << i << " -- " << adjncy[j] << "\n";
-        }
-    }
- */    
-    idx_t nvtxs = vertex_count;
-    idx_t ncon = 1;
-    idx_t nparts = cir_size;  // Set this to number of partitions
-    std::vector<idx_t> part(vertex_count);  // Output
-    
-    idx_t objval;
-    if (nparts > 1) {
-        idx_t options[METIS_NOPTIONS];
-        METIS_SetDefaultOptions(options);
-        options[METIS_OPTION_CONTIG] = 1;
-
-        int status = METIS_PartGraphKway(&nvtxs, &ncon,
-                                         xadj.data(), adjncy.data(),
-                                         NULL, NULL, NULL,
-                                         &nparts, NULL, NULL, options,
-                                         &objval, part.data());
-    
-        if (status != METIS_OK) {
-            fatal_error("METIS partitioning failed");
-        }
-    } else {
-        // Assign everything to part 0
-        std::fill(part.begin(), part.end(), 0);
-    }
-
-
-std::vector<PetscInt> counts(cir_size, 0);
-for (PetscInt i = 0; i < nvtxs; ++i) {
+PetscInt reindex_nodes_by_rank(const std::shared_ptr<Circuit>& circuit, size_t cidx,
+                               const std::vector<idx_t>& part)
+{
+  const int cir_rank = circuit->rank_in_comm;
+  const int cir_size = circuit->comm_size;
+  MPI_Comm circuit_comm = circuit->comm;
+  const idx_t nvtxs = part.size();
+  std::vector<PetscInt> counts(cir_size, 0);
+  for (PetscInt i = 0; i < nvtxs; ++i) {
     counts[part[i]]++;
-}
+  }
 
-// Compute the first PETSc node index owned by each circuit rank.
-std::vector<PetscInt> offsets(cir_size, 0);
-for (int r = 1; r < cir_size; ++r) {
+  // Compute the first PETSc node index owned by each circuit rank.
+  std::vector<PetscInt> offsets(cir_size, 0);
+  for (int r = 1; r < cir_size; ++r) {
     offsets[r] = offsets[r-1] + counts[r-1];
-}
-// Map between model node indices and PETSc indices grouped by owning rank.
-circuit->old2new.resize(nvtxs);
-circuit->new2old.resize(nvtxs);
-std::vector<PetscInt> position = offsets; // running positions
-for (PetscInt i = 0; i < nvtxs; ++i) {
+  }
+  // Map between model node indices and PETSc indices grouped by owning rank.
+  circuit->old2new.resize(nvtxs);
+  circuit->new2old.resize(nvtxs);
+  std::vector<PetscInt> position = offsets; // running positions
+  for (PetscInt i = 0; i < nvtxs; ++i) {
     PetscInt r = part[i];
     circuit->old2new[i] = position[r]++;
     circuit->new2old[circuit->old2new[i]] = i;
+  }
+
+  std::ofstream fout("partition_c" + std::to_string(cidx) + "_rank_" + std::to_string(cir_rank) + ".txt");
+  for (int i = 0; i < nvtxs; ++i) {
+      fout << circuit->nodes[i]->identifier
+         << " old=" << i
+         << " part=" << part[i]
+         << " petsc=" << circuit->old2new[i] << "\n";
+
+  }
+  fout.close();
+
+  MPI_Barrier(circuit_comm);
+  if (cir_rank == 0) {
+      if (settings::verbosity >= 6)
+        std::cerr << "METIS partition debug print complete.\n";
+  }
+  return counts[cir_rank];
 }
 
+void assign_node_and_face_ownership(const std::shared_ptr<Circuit>& circuit, size_t cidx,
+                              const std::vector<idx_t>& part,
+                              VertexMap& node_to_vertex)
+{
+  const int cir_rank = circuit->rank_in_comm;
+  size_t i = 0;
+  circuit->faces_owned.clear();
+  circuit->face_indices_owned.clear();
+  circuit->ghost_faces_owned.clear();
+  circuit->ghost_face_indices_owned.clear();
+  circuit->ghost_nodes_owned.clear();
+  circuit->ghost_nodes_owned1.clear();
+  circuit->ghost_indices_owned.clear();
 
-    std::ofstream fout("partition_c" + std::to_string(cidx) + "_rank_" + std::to_string(cir_rank) + ".txt");
-    for (int i = 0; i < nvtxs; ++i) {
-        fout << circuit->nodes[i]->identifier
-     << " old=" << i
-     << " part=" << part[i]
-     << " petsc=" << circuit->old2new[i] << "\n";
-
+  for (auto& face : circuit->faces) {
+    int u_rank = part[node_to_vertex[face->unode]];
+    int v_rank = part[node_to_vertex[face->dnode]];
+    face->owner = u_rank;
+    if (face->owner == cir_rank) {
+      circuit->faces_owned.push_back(face);
+      circuit->face_indices_owned.push_back(i);
     }
-    fout.close();
-    
-    MPI_Barrier(circuit_comm);
-    if (cir_rank == 0) {
-        if (settings::verbosity >= 6)
-          std::cerr << "METIS partition debug print complete.\n";
+
+    if ((u_rank == cir_rank || v_rank == cir_rank) && face->owner != cir_rank) {
+      circuit->ghost_faces_owned[face->owner].push_back(face);
+      circuit->ghost_face_indices_owned.push_back(i);
     }
-    
-    size_t i = 0;
-    circuit->faces_owned.clear();
-    circuit->face_indices_owned.clear();
-    circuit->ghost_faces_owned.clear();
-    circuit->ghost_face_indices_owned.clear();
-    circuit->ghost_nodes_owned.clear();
-    circuit->ghost_nodes_owned1.clear();
-    circuit->ghost_indices_owned.clear();
 
-    for (auto& face : circuit->faces) {
-      int u_rank = part[node_to_vertex[face->unode]];
-      int v_rank = part[node_to_vertex[face->dnode]];
-      face->owner = u_rank;
-      if (face->owner == cir_rank) {
-        circuit->faces_owned.push_back(face);
-        circuit->face_indices_owned.push_back(i);
-      }
-
-  	if ((u_rank == cir_rank || v_rank == cir_rank) && face->owner != cir_rank) {
-              circuit->ghost_faces_owned[face->owner].push_back(face);
-              circuit->ghost_face_indices_owned.push_back(i);
-          }
-  		
-  	if (v_rank != cir_rank && u_rank == cir_rank) {
-              circuit->ghost_nodes_owned[v_rank].push_back(face->dnode);
-              circuit->ghost_nodes_owned1.push_back(face->dnode);
-              circuit->ghost_indices_owned.push_back(circuit->old2new[face->dnode->node_ind]); // convert face->dnode->node_ind (old vertex index) to circuit-local index via old2new
-          }
+    if (v_rank != cir_rank && u_rank == cir_rank) {
+      circuit->ghost_nodes_owned[v_rank].push_back(face->dnode);
+      circuit->ghost_nodes_owned1.push_back(face->dnode);
+      circuit->ghost_indices_owned.push_back(circuit->old2new[face->dnode->node_ind]);
+    }
     if (u_rank != cir_rank && v_rank == cir_rank) {
-              circuit->ghost_nodes_owned[u_rank].push_back(face->unode);
-              circuit->ghost_nodes_owned1.push_back(face->unode);
-              circuit->ghost_indices_owned.push_back(circuit->old2new[face->unode->node_ind]);
-          }
-      ++i;
-  	}
+      circuit->ghost_nodes_owned[u_rank].push_back(face->unode);
+      circuit->ghost_nodes_owned1.push_back(face->unode);
+      circuit->ghost_indices_owned.push_back(circuit->old2new[face->unode->node_ind]);
+    }
+    ++i;
+  }
 
-  	// for (auto& face : circuit->faces) {
-        // std::cout << "Face " << face->faceno
-                  // << " connects nodes " << face->unode->identifier
-                  // << " and " << face->dnode->identifier
-                  // << " => Owner: " << face->owner << "\n";
-    // }
-  
-    std::ofstream ghost_debug("ghosts_circuit" + std::to_string(cidx) + "_rank_" + std::to_string(cir_rank) + ".txt");
-    for (const auto& [rank, nodes] : circuit->ghost_nodes_owned) {
-        ghost_debug << "Need nodes from rank " << rank << ": ";
-        for (auto node : nodes)
-        ghost_debug << node->identifier << " ";
-        ghost_debug << "\n";
-    }
-    for (const auto& [rank, faces] : circuit->ghost_faces_owned) {
-        ghost_debug << "Need faces from rank " << rank << ": ";
-        for (auto face : faces)
-        ghost_debug << face->faceno << " ";
-    
-        ghost_debug << "\n";
-    }
-    ghost_debug.close();
-    
+  std::ofstream ghost_debug("ghosts_circuit" + std::to_string(cidx) + "_rank_" + std::to_string(cir_rank) + ".txt");
+  for (const auto& [rank, nodes] : circuit->ghost_nodes_owned) {
+    ghost_debug << "Need nodes from rank " << rank << ": ";
+    for (auto node : nodes)
+      ghost_debug << node->identifier << " ";
+    ghost_debug << "\n";
+  }
+  for (const auto& [rank, faces] : circuit->ghost_faces_owned) {
+    ghost_debug << "Need faces from rank " << rank << ": ";
+    for (auto face : faces)
+      ghost_debug << face->faceno << " ";
+
+    ghost_debug << "\n";
+  }
+  ghost_debug.close();
+
   for (auto& node : circuit->nodes) {
     if (part[node_to_vertex[node]] == cir_rank) {
       circuit->nodes_owned.push_back(node);
       circuit->indices_owned.push_back(circuit->old2new[node->node_ind]);
     }
   }
-PetscInt local_nrows = counts[cir_rank];
 
-// Debug print faces_owned per rank
-{
-  std::ofstream fout("faces_owned_c" + std::to_string(cidx) + "_rank_" + std::to_string(cir_rank)+ ".txt");
+  // Debug print faces_owned per rank
+  {
+    std::ofstream fout("faces_owned_c" + std::to_string(cidx) + "_rank_" + std::to_string(cir_rank)+ ".txt");
 
-  fout << "Rank " << mpi::rank << " owns " << circuit->faces_owned.size() << " faces\n";
-  for (auto& face : circuit->faces_owned) {
-    fout << "Face " << face->faceno
-         << " upstream node: " << face->unode->identifier
-         << " (rank " << part[node_to_vertex[face->unode]] << ")"
-         << " downstream node: " << face->dnode->identifier
-         << " (rank " << part[node_to_vertex[face->dnode]] << ")"
-         << " => Owner: " << face->owner << "\n";
+    fout << "Rank " << mpi::rank << " owns " << circuit->faces_owned.size() << " faces\n";
+    for (auto& face : circuit->faces_owned) {
+      fout << "Face " << face->faceno
+           << " upstream node: " << face->unode->identifier
+           << " (rank " << part[node_to_vertex[face->unode]] << ")"
+           << " downstream node: " << face->dnode->identifier
+           << " (rank " << part[node_to_vertex[face->dnode]] << ")"
+           << " => Owner: " << face->owner << "\n";
+    }
   }
 }
 
-
-// ---- Build face_old2new for faces (contiguous per owner rank) ----
+void reindex_faces_by_rank(const std::shared_ptr<Circuit>& circuit, size_t cidx)
 {
+  const int cir_rank = circuit->rank_in_comm;
+  const int cir_size = circuit->comm_size;
   // 1) Count faces per rank
   std::vector<PetscInt> face_counts(cir_size, 0);
   for (size_t f = 0; f < circuit->faces.size(); ++f) {
@@ -1021,22 +994,6 @@ PetscInt local_nrows = counts[cir_rank];
     }
   }
 
-  // 4) Convenience: local list of owned face local indices (for this rank)
-  // circuit->face_local_indices_owned.clear();
-  // for (size_t idx = 0; idx < circuit->face_indices_owned.size(); ++idx) {
-  //   size_t f_old = circuit->face_indices_owned[idx];            // old/global-in-circuit face index
-  //   PetscInt f_local = circuit->face_old2new[f_old];            // contiguous index within circuit by owner-grouping
-  //   circuit->face_local_indices_owned.push_back(f_local);
-  // }
-
-  // (Optional) If you want local indices for ghost faces too:
-  // circuit->ghost_face_local_indices_owned.clear();
-  // for (size_t idx = 0; idx < circuit->ghost_face_indices_owned.size(); ++idx) {
-  //   size_t f_old = circuit->ghost_face_indices_owned[idx];
-  //   PetscInt f_local = circuit->face_old2new[f_old];
-  //   circuit->ghost_face_local_indices_owned.push_back(f_local);
-  // }
-
   // Debug dump
   {
     std::ofstream fdbg("face_reindex_c" + std::to_string(cidx) +
@@ -1057,91 +1014,121 @@ PetscInt local_nrows = counts[cir_rank];
   }
 }
 
+void initialize_petsc_system(const std::shared_ptr<Circuit>& circuit,
+                             PetscInt local_nrows, PetscInt global_nrows)
+{
+  MPI_Comm circuit_comm = circuit->comm;
+  auto &A = circuit->A;
+  MatCreate(circuit_comm, &A);
+  MatSetSizes(A, local_nrows, local_nrows, global_nrows, global_nrows);
+  MatSetFromOptions(A);
+  MatSetUp(A);
 
-// --- PETSc create matrix and vectors with METIS partition sizes ---
-PetscInt global_nrows = vertex_count; // same as nvtxs
+  auto &Ah = circuit->Ah;
+  MatCreate(circuit_comm, &Ah);
+  MatSetSizes(Ah, local_nrows, local_nrows, global_nrows, global_nrows);
+  MatSetFromOptions(Ah);
+  MatSetUp(Ah);
 
-    PetscInt n = circuit->nodes.size();
+  auto &b = circuit->b;
+  VecCreate(circuit_comm, &b);
+  VecSetSizes(b, local_nrows, global_nrows);
+  VecSetFromOptions(b);
 
-    auto &A = circuit->A; 
-    MatCreate(circuit_comm, &A);
-    MatSetSizes(A, local_nrows, local_nrows, global_nrows, global_nrows);
-    MatSetFromOptions(A);
-    MatSetUp(A);
-    
-    auto &Ah = circuit->Ah;
-    MatCreate(circuit_comm, &Ah);
-    MatSetSizes(Ah, local_nrows, local_nrows, global_nrows, global_nrows);
-    MatSetFromOptions(Ah);
-    MatSetUp(Ah);
+  auto &bh = circuit->bh;
+  VecCreate(circuit_comm, &bh);
+  VecSetSizes(bh, local_nrows, global_nrows);
+  VecSetFromOptions(bh);
 
-    auto &b = circuit->b;
-    VecCreate(circuit_comm, &b);
-    VecSetSizes(b, local_nrows, global_nrows);
-    VecSetFromOptions(b);
-    
-    auto &bh = circuit->bh;
-    VecCreate(circuit_comm, &bh);
-    VecSetSizes(bh, local_nrows, global_nrows);
-    VecSetFromOptions(bh);
+  auto &pc = circuit->pc;
+  VecCreate(circuit_comm, &pc);
+  VecSetSizes(pc, local_nrows, global_nrows);
+  VecSetFromOptions(pc);
 
-    auto &pc = circuit->pc; 
-    VecCreate(circuit_comm, &pc);
-    VecSetSizes(pc, local_nrows, global_nrows);
-    VecSetFromOptions(pc);
-    
-    auto &enth = circuit->enth;
-    VecCreate(circuit_comm, &enth);
-    VecSetSizes(enth, local_nrows, global_nrows);
-    VecSetFromOptions(enth);
+  auto &enth = circuit->enth;
+  VecCreate(circuit_comm, &enth);
+  VecSetSizes(enth, local_nrows, global_nrows);
+  VecSetFromOptions(enth);
 
-    auto &ksp = circuit->ksp;
-    KSPCreate(circuit->comm, &ksp);
-    KSPSetOperators(ksp, A, A);
-    KSPSetFromOptions(ksp);
+  auto &ksp = circuit->ksp;
+  KSPCreate(circuit->comm, &ksp);
+  KSPSetOperators(ksp, A, A);
+  KSPSetFromOptions(ksp);
 
-    auto &ksph = circuit->ksph;
-    KSPCreate(circuit->comm, &ksph);
-    KSPSetOperators(ksph, Ah, Ah);
-    KSPSetFromOptions(ksph);
-
-    PetscInt n_faces_owned = circuit->face_indices_owned.size();
-// ghost indices in PETSc global numbering
-circuit->ghost_face_global_indices.clear();
-for (auto f_old : circuit->ghost_face_indices_owned) {
-  circuit->ghost_face_global_indices.push_back(circuit->face_old2new[f_old]);
+  auto &ksph = circuit->ksph;
+  KSPCreate(circuit->comm, &ksph);
+  KSPSetOperators(ksph, Ah, Ah);
+  KSPSetFromOptions(ksph);
 }
-PetscInt n_faces_ghost = circuit->ghost_face_global_indices.size();
 
-    // Create ghost vectors
-    VecCreateGhost(circuit_comm, n_faces_owned, PETSC_DECIDE, n_faces_ghost,
-                   circuit->ghost_face_global_indices.data(), &circuit->vflow_gues_local);
-    VecCreateGhost(circuit_comm, n_faces_owned, PETSC_DECIDE, n_faces_ghost,
-                   circuit->ghost_face_global_indices.data(), &circuit->aminus_local);
-    VecCreateGhost(circuit_comm, n_faces_owned, PETSC_DECIDE, n_faces_ghost,
-                   circuit->ghost_face_global_indices.data(), &circuit->aplus_local);
-    VecCreateGhost(circuit_comm, n_faces_owned, PETSC_DECIDE, n_faces_ghost,
-                   circuit->ghost_face_global_indices.data(), &circuit->bplus_local);
-    VecCreateGhost(circuit_comm, n_faces_owned, PETSC_DECIDE, n_faces_ghost,
-                   circuit->ghost_face_global_indices.data(), &circuit->bminus_local);
-
-    VecCreateGhost(circuit_comm, n_faces_owned, PETSC_DECIDE, n_faces_ghost,
-               circuit->ghost_face_global_indices.data(), &circuit->rhomass_local);
-
-	PetscInt n_local = circuit->indices_owned.size();
-    PetscInt nghost  = circuit->ghost_indices_owned.size();
-		   
-    VecCreateGhost(circuit_comm, n_local, PETSC_DECIDE, nghost,
-               circuit->ghost_indices_owned.data(), &circuit->pc_local);
-
-    VecCreateGhost(circuit_comm, n_local, PETSC_DECIDE, nghost,
-               circuit->ghost_indices_owned.data(), &circuit->velocity_local);
-
-    VecCreateGhost(circuit_comm, n_local, PETSC_DECIDE, nghost,
-               circuit->ghost_indices_owned.data(), &circuit->enth_local);
-   
+void create_ghost_vectors(const std::shared_ptr<Circuit>& circuit)
+{
+  MPI_Comm circuit_comm = circuit->comm;
+  PetscInt n_faces_owned = circuit->face_indices_owned.size();
+  // ghost indices in PETSc global numbering
+  circuit->ghost_face_global_indices.clear();
+  for (auto f_old : circuit->ghost_face_indices_owned) {
+    circuit->ghost_face_global_indices.push_back(circuit->face_old2new[f_old]);
   }
+  PetscInt n_faces_ghost = circuit->ghost_face_global_indices.size();
 
+  // Create ghost vectors
+  VecCreateGhost(circuit_comm, n_faces_owned, PETSC_DECIDE, n_faces_ghost,
+                 circuit->ghost_face_global_indices.data(), &circuit->vflow_gues_local);
+  VecCreateGhost(circuit_comm, n_faces_owned, PETSC_DECIDE, n_faces_ghost,
+                 circuit->ghost_face_global_indices.data(), &circuit->aminus_local);
+  VecCreateGhost(circuit_comm, n_faces_owned, PETSC_DECIDE, n_faces_ghost,
+                 circuit->ghost_face_global_indices.data(), &circuit->aplus_local);
+  VecCreateGhost(circuit_comm, n_faces_owned, PETSC_DECIDE, n_faces_ghost,
+                 circuit->ghost_face_global_indices.data(), &circuit->bplus_local);
+  VecCreateGhost(circuit_comm, n_faces_owned, PETSC_DECIDE, n_faces_ghost,
+                 circuit->ghost_face_global_indices.data(), &circuit->bminus_local);
+
+  VecCreateGhost(circuit_comm, n_faces_owned, PETSC_DECIDE, n_faces_ghost,
+                 circuit->ghost_face_global_indices.data(), &circuit->rhomass_local);
+
+  PetscInt n_local = circuit->indices_owned.size();
+  PetscInt nghost  = circuit->ghost_indices_owned.size();
+
+  VecCreateGhost(circuit_comm, n_local, PETSC_DECIDE, nghost,
+                 circuit->ghost_indices_owned.data(), &circuit->pc_local);
+
+  VecCreateGhost(circuit_comm, n_local, PETSC_DECIDE, nghost,
+                 circuit->ghost_indices_owned.data(), &circuit->velocity_local);
+
+  VecCreateGhost(circuit_comm, n_local, PETSC_DECIDE, nghost,
+                 circuit->ghost_indices_owned.data(), &circuit->enth_local);
+}
+
+void initialize_circuit_partition(const std::shared_ptr<Circuit>& circuit, size_t cidx)
+{
+  VertexMap node_to_vertex;
+  const auto part = partition_circuit_nodes(circuit, node_to_vertex);
+  const auto local_nrows = reindex_nodes_by_rank(circuit, cidx, part);
+  assign_node_and_face_ownership(circuit, cidx, part, node_to_vertex);
+  reindex_faces_by_rank(circuit, cidx);
+  initialize_petsc_system(circuit, local_nrows, part.size());
+  create_ghost_vectors(circuit);
+}
+
+} // namespace
+
+//! Assign ranks to flow circuits and HSLABs, then partition multi-rank
+//! flow circuits and initialize their PETSc matrices and ghost vectors.
+void calculate_work()
+{
+  const auto alloc = allocate_component_ranks();
+  model::circuits_owned.clear();
+  model::hslabs_owned.clear();
+  assign_circuits_to_ranks(alloc);
+  assign_hslabs_to_ranks(alloc);
+
+  for (size_t cidx = 0; cidx < model::circuits.size(); ++cidx) {
+    auto& circuit = model::circuits[cidx];
+    if (circuit->comm != MPI_COMM_NULL) {
+      initialize_circuit_partition(circuit, cidx);
+    }
+  }
 }
 
 } // namespace opensd
