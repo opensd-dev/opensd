@@ -3,7 +3,8 @@
 import opensd
 import math
 import os
-from time import perf_counter
+
+mesh = int(os.getenv('OPENSD_MESH', '20'))
 
 # Define sodium (shell side)
 Na6 = opensd.Fluid(name="Na6")
@@ -50,7 +51,7 @@ Af = 0.25*math.pi*1.831**2 - 3600*0.25*math.pi*0.019**2
 Pw = math.pi*(1.831+3600*0.019)
 dh = 4.*Af/(Pw)
 
-pipe1 = circuit1.add_pipe("pipe1",dh,7.5,"node1","node2",'DW',30.,20,cfarea=Af) #npar=1
+pipe1 = circuit1.add_pipe("pipe1",dh,7.5,"node1","node2",'DW',30.,mesh,cfarea=Af) #npar=1
 
 bc1 = circuit1.add_BC("bc1","node1",'P',5.E5)
 bc2 = circuit1.add_BC("bc2","node1",'T',817.)
@@ -64,7 +65,7 @@ circuit2.assign_fluid(flname="Na6",fltype="incompressible",fllib="User")
 node3 = circuit2.add_node("node3")
 node4 = circuit2.add_node("node4")
 
-pipe2=circuit2.add_pipe("pipe2",0.0174,7.5,"node3","node4",'DW',30.,20,npar=3600) #,heat_input=308.E6
+pipe2=circuit2.add_pipe("pipe2",0.0174,7.5,"node3","node4",'DW',30.,mesh,npar=3600) #,heat_input=308.E6
 
 bc4 = circuit2.add_BC("bc4","node3",'P',5.E5)
 bc5 = circuit2.add_BC("bc5","node3",'T',628.)
@@ -98,7 +99,7 @@ initial_guess = opensd.InitialGuess(geometry,conditions)
 initial_guess.export_to_xml('initial_guess.xml')
 
 settings = opensd.Settings()
-settings.verbosity = 6
+settings.verbosity = int(os.getenv('OPENSD_VERBOSITY', '6'))
 settings.temp_solve = True
 settings.flag_write = True
 settings.run_mode = "steady"
@@ -117,24 +118,20 @@ actions = opensd.Actions([a1])
 actions.export_to_xml()
 
 
-def run_phase():
-    start = perf_counter()
-    opensd.run(mpi_args=['mpiexec', '-n', os.getenv('OPENSD_MPI_RANKS', '1')],
-               opensd_exec=os.getenv('OPENSD_EXEC', 'opensd'), threads=1)
-    return perf_counter() - start
+def run_phase(ranks, threads):
+    opensd.run(mpi_args=['mpiexec', '-n', str(ranks)],
+               opensd_exec=os.getenv('OPENSD_EXEC', 'opensd'), threads=threads)
 
 
-steady = run_phase()
+# Generate the restart on one rank regardless of the transient partition.
+run_phase(1, 1)
 
 settings.run_mode = "transient"
 settings.no_main_iter = 500
-settings.tim_slot = [[1.0, 50.0]]
+settings.tim_slot = [[float(os.getenv('OPENSD_DT', '1.0')),
+                      float(os.getenv('OPENSD_END_TIME', '50.0'))]]
 settings.flag_write = False
 settings.export_to_xml()
 
-transient = run_phase()
-print(f"Steady: {steady:.4f} s, transient: {transient:.4f} s, total: {steady + transient:.4f} s")
-if os.getenv('OPENSD_TIMINGS'):
-    with open(os.environ['OPENSD_TIMINGS'], 'w') as timings:
-        timings.write(f"{steady},{transient}\n")
+run_phase(os.getenv('OPENSD_MPI_RANKS', '1'), int(os.getenv('OPENSD_THREADS', '1')))
 
