@@ -12,6 +12,7 @@ if(NOT TARGET Catch2::Catch2WithMain)
 endif()
 
 set(TEST_NAMES
+  test_hslab_boundaries
   test_string_utils
 )
 

@@ -264,7 +264,52 @@ void writeValue(double time, double delt) {
   f1.flush();
 }
 
+namespace {
+
+// Feedback callbacks run on every rank and can read nodes and pipes outside
+// the local partition. Only the owner contributes each value in model order.
+void sync_feedback_inputs()
+{
+  size_t count = 0;
+  for (const auto& circuit : model::circuits)
+    count += circuit->nodes.size() + circuit->faces.size();
+
+  std::vector<double> values(count, 0.0);
+  size_t offset = 0;
+  for (const auto& circuit : model::circuits) {
+    for (const auto& node : circuit->nodes_owned)
+      values[offset + node->node_ind] = node->stemp_gues;
+    offset += circuit->nodes.size();
+    for (auto i : circuit->face_indices_owned)
+      values[offset + i] = circuit->faces[i]->mflow;
+    offset += circuit->faces.size();
+  }
+
+  MPI_Allreduce(MPI_IN_PLACE, values.data(), static_cast<int>(count),
+                MPI_DOUBLE, MPI_SUM, mpi::intracomm);
+
+  offset = 0;
+  for (const auto& circuit : model::circuits) {
+    for (const auto& node : circuit->nodes)
+      node->stemp_gues = values[offset++];
+    for (const auto& face : circuit->faces)
+      face->mflow = values[offset++];
+
+    // Match the serial mean even when a pipe spans several ranks.
+    for (const auto& pipe : circuit->pipes) {
+      if (pipe->faces.empty()) continue;
+      double sum = 0.0;
+      for (const auto& face : pipe->faces) sum += face->mflow;
+      pipe->mflow = sum / pipe->faces.size();
+    }
+  }
+}
+
+} // namespace
+
 void updateCalcs(double time, double delt) {
+  if (Calculate::registry.empty()) return;
+  if (mpi::n_procs > 1) sync_feedback_inputs();
   for (auto& calc : Calculate::registry) {
     calc->update(time, delt);
   }

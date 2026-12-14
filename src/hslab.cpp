@@ -212,8 +212,9 @@ void discretize_layers() {
   }
 
 
-	for (auto& layer : hslab->layers) {
-      // layer->hslab = hslab;
+    hslab->uwnodes.clear();
+    hslab->dwnodes.clear();
+    for (auto& layer : hslab->layers) {
       int nnodes = layer->nnodes;
       int ninc   = hslab->ninc;
       
@@ -247,7 +248,6 @@ void discretize_layers() {
       }
 
       layer->snodes.clear();
-      hslab->dwnodes.clear();
       for (int i = 0; i < nnodes; ++i) {
         for (int j = 0; j < ninc; ++j) {
       
@@ -325,7 +325,8 @@ void discretize_layers() {
 			hslab->uwnodes.push_back(snode);
           }
       
-          if (i == nnodes - 1) {
+          // Internal layer interfaces conduct heat but have no external BC.
+          if (i == nnodes - 1 && layer->layerno == hslab->nlayers - 1) {
             snode->d_boundary_index = hslab->dwnodes.size();
             hslab->dwnodes.push_back(snode);
             snode->AFF = AFF[j];
