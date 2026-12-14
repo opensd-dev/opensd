@@ -43,6 +43,7 @@ int opensd_init(int argc, char* argv[], const void* intracomm) {
   // Read XML input files
   // if (!read_model_xml())
   read_separate_xml_files();
+  if (mpi::intracomm == MPI_COMM_NULL) return 0;
   discretize_pipes();
   discretize_layers();
   
@@ -296,7 +297,18 @@ void read_separate_xml_files()
               << ", Density: " << fptr->rhomass() << " kg/m3" << std::endl;
   }
   read_geometry_xml();
-  // read_conditions_xml();
+
+  // Keep the complete coupled model on rank zero. Its circuit solvers,
+  // residuals, output and restart all use the same single-rank communicator.
+  if (!model::hslabs.empty() && mpi::n_procs > 1) {
+    if (!mpi::master) {
+      mpi::intracomm = MPI_COMM_NULL;
+      return;
+    }
+    std::cout << "HSLAB model: running the complete calculation on MPI rank 0.\n";
+    mpi::intracomm = MPI_COMM_SELF;
+    mpi::n_procs = 1;
+  }
 
   read_actions_xml();  // <— Add here
   read_post_xml();

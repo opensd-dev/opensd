@@ -1,16 +1,8 @@
 //! \file calculate_work.cpp
 //! \brief MPI rank allocation and circuit partitioning.
 //!
-//! **Model decomposition.** MPI ranks are first distributed among the flow
-//! circuits and heat slabs according to workload. By default, a solid node
-//! has the same weight as a fluid node. `OPENSD_SOLID_NODE_WEIGHT` adjusts
-//! the solid-node weight. Larger flow circuits can receive more ranks, while
-//! smaller components may share a rank. Each flow circuit gets a dedicated
-//! communicator via `MPI_Comm_split`.
-//!
-//! **Circuit decomposition.** Only flow circuits assigned more than one rank
-//! are partitioned using METIS. Each heat slab remains on one rank to preserve
-//! its complete solid-energy system, including axial conduction.
+//! MPI ranks are allocated to fluid circuits by node count. Coupled models
+//! enter here with a single active rank, so their circuits stay intact.
 #include "opensd/simulation.h"
 
 #include <algorithm>
@@ -31,7 +23,6 @@
 
 #include "opensd/circuit.h"
 #include "opensd/error.h"
-#include "opensd/hslab.h"
 #include "opensd/message_passing.h"
 #include "opensd/settings.h"
 
@@ -133,58 +124,6 @@ Allocation allocate_circuits(int P, const std::vector<long long>& work) {
 
 namespace {
 
-Allocation allocate_component_ranks()
-{
-  // Index flow circuits first, then HSLABs. Use one unit of work per fluid
-  // node and OPENSD_SOLID_NODE_WEIGHT units per solid node (default 1).
-  std::vector<long long> work;
-  work.reserve(model::circuits.size() + model::hslabs.size());
-  for (auto& c : model::circuits) {
-    work.push_back(static_cast<long long>(c->nodes.size()));
-  }
-
-  double solid_node_weight = 1.0;
-  if (const char* value = std::getenv("OPENSD_SOLID_NODE_WEIGHT")) {
-    solid_node_weight = std::max(0.01, std::atof(value));
-  }
-  for (auto& hslab : model::hslabs) {
-    long long solid_nodes = 0;
-    for (auto& layer : hslab->layers) {
-      solid_nodes += static_cast<long long>(layer->snodes.size());
-    }
-    work.push_back(std::max(1LL, static_cast<long long>(
-        std::llround(solid_node_weight * solid_nodes))));
-  }
-
-  Allocation alloc = allocate_circuits(mpi::n_procs, work);
-  auto& ranks_for_c = alloc.ranks_for_c;
-  auto& start       = alloc.start;
-
-  // Keep each HSLAB's complete solid-energy system on one rank, including axial
-  // conduction. Redistribute any excess HSLAB ranks among the flow circuits.
-  int excess_ranks = 0;
-  for (size_t hidx = 0; hidx < model::hslabs.size(); ++hidx) {
-    const size_t aidx = model::circuits.size() + hidx;
-    if (ranks_for_c[aidx] > 1) {
-      excess_ranks += ranks_for_c[aidx] - 1;
-      ranks_for_c[aidx] = 1;
-    }
-  }
-  if (excess_ranks > 0 && !model::circuits.empty()) {
-    while (excess_ranks-- > 0) {
-      size_t best = 0;
-      for (size_t i = 1; i < model::circuits.size(); ++i) {
-        if (work[i] * ranks_for_c[best] > work[best] * ranks_for_c[i]) best = i;
-      }
-      ++ranks_for_c[best];
-    }
-    start[0] = 0;
-    for (size_t i = 1; i < start.size(); ++i)
-      start[i] = start[i - 1] + ranks_for_c[i - 1];
-  }
-  return alloc;
-}
-
 void assign_circuits_to_ranks(const Allocation& alloc)
 {
   for (size_t cidx = 0; cidx < model::circuits.size(); ++cidx) {
@@ -236,28 +175,6 @@ void assign_circuits_to_ranks(const Allocation& alloc)
                 << std::endl;
     }
     model::circuits_owned.push_back(circuit);
-  }
-}
-
-void assign_hslabs_to_ranks(const Allocation& alloc)
-{
-  for (size_t hidx = 0; hidx < model::hslabs.size(); ++hidx) {
-    auto& hslab = model::hslabs[hidx];
-    const size_t aidx = model::circuits.size() + hidx;
-    const int lo = alloc.start[aidx];
-    const int hi = lo + alloc.ranks_for_c[aidx];
-    const int color = mpi::rank >= lo && mpi::rank < hi
-                        ? static_cast<int>(aidx) : MPI_UNDEFINED;
-    MPI_Comm_split(mpi::intracomm, color, mpi::rank - lo, &hslab->comm);
-    hslab->root_world_rank = lo;
-    if (hslab->comm != MPI_COMM_NULL) {
-      MPI_Comm_rank(hslab->comm, &hslab->rank_in_comm);
-      MPI_Comm_size(hslab->comm, &hslab->comm_size);
-      model::hslabs_owned.push_back(hslab);
-    } else {
-      hslab->rank_in_comm = -1;
-      hslab->comm_size = 0;
-    }
   }
 }
 
@@ -597,15 +514,16 @@ void initialize_circuit_partition(const std::shared_ptr<Circuit>& circuit, size_
 
 } // namespace
 
-//! Assign ranks to flow circuits and HSLABs, then partition multi-rank
-//! flow circuits and initialize their PETSc matrices and ghost vectors.
+//! Assign ranks to fluid circuits and partition multi-rank circuits.
 void calculate_work()
 {
-  const auto alloc = allocate_component_ranks();
   model::circuits_owned.clear();
-  model::hslabs_owned.clear();
-  assign_circuits_to_ranks(alloc);
-  assign_hslabs_to_ranks(alloc);
+  std::vector<long long> work;
+  work.reserve(model::circuits.size());
+  for (const auto& circuit : model::circuits)
+    work.push_back(static_cast<long long>(circuit->nodes.size()));
+  if (work.empty()) return;
+  assign_circuits_to_ranks(allocate_circuits(mpi::n_procs, work));
 
   for (size_t cidx = 0; cidx < model::circuits.size(); ++cidx) {
     auto& circuit = model::circuits[cidx];

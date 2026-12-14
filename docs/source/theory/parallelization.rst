@@ -4,7 +4,10 @@
 Parallelization
 ===============
 
-OpenSD distributes flow circuits and heat slabs among MPI processes (ranks).
+OpenSD distributes fluid-only models across MPI ranks. If the geometry
+contains any HSLAB, rank 0 runs the complete model, including all circuits.
+Other ranks stop after reading the geometry and wait for finalization.
+
 Within each rank, OpenMP threads can evaluate independent face momentum
 equations and update owned nodes and faces. The pressure correction couples
 the nodes of a circuit, so all ranks assigned to that circuit participate in
@@ -13,15 +16,11 @@ the linear solve. For run-time settings, see :ref:`usersguide_parallel`.
 Domain Decomposition
 ====================
 
-OpenSD distributes work in two stages.
+For fluid-only models, OpenSD distributes work in two stages.
 
-#. **Allocate ranks to components.** Each fluid node contributes one unit of
-   work. Each solid node contributes one unit by default, adjustable through
-   :envvar:`OPENSD_SOLID_NODE_WEIGHT`. Larger circuits can receive several
-   ranks, and smaller components can share a rank. Each heat slab stays on
-   one rank so that its energy balance includes all axial conduction terms.
-   OpenSD redistributes any excess slab ranks to the flow circuits, assigning
-   each available rank to the circuit with the most work per assigned rank.
+#. **Allocate ranks to circuits.** OpenSD estimates the work of each circuit
+   from its fluid node count. Large circuits can span multiple ranks and
+   small circuits can share a rank.
 
 #. **Partition each flow circuit.** OpenSD creates a communicator for each
    circuit with ``MPI_Comm_split``. A single-rank circuit remains intact.
@@ -46,9 +45,8 @@ Data Communication and Computation
 ==================================
 
 PETSc exchanges data between owners and ghosts within a circuit through
-``VecGhostUpdateBegin`` and ``VecGhostUpdateEnd``. Fluid–solid coupling and
-convergence checks span the model because a slab and its adjoining fluid
-faces can belong to different circuit communicators.
+``VecGhostUpdateBegin`` and ``VecGhostUpdateEnd``. Convergence checks
+combine residuals across the active ranks.
 
 .. _alg-transient-parallel:
 
@@ -85,39 +83,11 @@ iteration. Otherwise, the solver proceeds to the energy equations.
 Fluid–solid energy coupling
 ---------------------------
 
-For each slab, the fluid face owners supply static temperature, velocity,
-density, specific heat and thermal conductivity to the slab owner through
-``MPI_Reduce``. Only the owner of each face contributes to its entry in the
-sum. The slab owner uses these values to evaluate the pipe heat-transfer
-coefficients and solve the solid energy balance :eq:`solid_discrete`.
-
-In a **multi-rank transient** calculation, the following sequence allows
-the fluid and solid solves to overlap.
-
-#. **Predict.** While slab owners solve for solid temperatures, fluid ranks
-   solve for enthalpy using the previous interface heat rates.
-#. **Exchange.** Each slab owner broadcasts the new solid temperatures,
-   heat-transfer coefficients and wall heat rates with ``MPI_Bcast``.
-   Each rank rebuilds the heat inputs for its fluid faces.
-#. **Correct.** Fluid ranks solve the enthalpy equation again with the
-   updated heat rates. Setting :envvar:`OPENSD_LAGGED_COUPLING` skips this
-   second solve. The new heat rates then enter the next fluid iteration.
-
-For **steady-state or single-rank** calculations, the solver updates the
-solid temperatures and wall heat rates before a single fluid energy solve.
-In either sequence, the fluid energy solve uses PETSc to assemble and solve
-the circuit system and refresh ghost enthalpies.
-
-Coupled convergence
--------------------
-
-After the fluid energy solve, face owners return updated static temperatures
-to the slab owners for the residual calculation. A model-wide
-``MPI_Allreduce`` computes a separate maximum for mass, momentum, fluid energy
-and solid energy. All four maxima must fall below their respective tolerances.
-Otherwise, all ranks return to the :ref:`flow iteration <alg-transient-parallel>`
-with the updated thermal state. On convergence, the solver accepts the
-current state and advances to the next time step in a transient calculation.
+Rank 0 solves the heat slabs in input order. It evaluates each wall's
+heat transfer using local fluid properties, solves the solid energy balance
+:eq:`solid_discrete` and applies the wall heat rates directly to the adjacent
+fluid faces. The fluid energy solve then uses these heat rates. No slab
+temperatures or boundary data are exchanged between MPI ranks.
 
 .. bibliography::
    :style: unsrt

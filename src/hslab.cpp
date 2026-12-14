@@ -27,7 +27,6 @@ namespace opensd {
 
 namespace model {
 vector<std::shared_ptr<HSlab>> hslabs;
-vector<std::shared_ptr<HSlab>> hslabs_owned;
 } // namespace model
 
 //==============================================================================

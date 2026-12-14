@@ -1,7 +1,7 @@
-"""Measure Tutorial 6 transient scaling after a one-rank steady solve.
+"""Measure Tutorial 6 transient runtime after a one-rank steady solve.
 
     python3 tutorials/tutorial6/benchmark.py --exe ./build/opensd \
-        --meshes 100 250 500 --ranks 1 2 3 4 --threads 1 2 --dt 0.1 --end-time 50
+        --meshes 100 250 500 --ranks 1 --threads 1 2 --dt 0.1 --end-time 50
 """
 
 import argparse
@@ -44,7 +44,9 @@ def main():
     args = parser.parse_args()
     if args.counts and args.ranks:
         parser.error("Use either positional ranks or --ranks")
-    ranks = args.ranks or args.counts or [1, 2, 3, 4]
+    ranks = args.ranks or args.counts or [1]
+    if any(n > 1 for n in ranks):
+        print("Tutorial 6 contains an HSLAB. Only rank 0 computes.", file=sys.stderr)
     if min(*ranks, *args.meshes, *args.threads, args.repeats) < 1:
         parser.error("Meshes, ranks, threads and repeats must be positive")
     if not 0 < args.dt <= args.end_time < math.inf:
@@ -63,7 +65,6 @@ def main():
                OPENSD_TRANSIENT_OUTPUT="0",
                OPENSD_DT=str(args.dt), OPENSD_END_TIME=str(args.end_time),
                OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
-    env.pop("OPENSD_LAGGED_COUPLING", None)
     # The solver embeds Python and doesn't automatically activate our venv.
     paths = [str(source.parents[1]), *site.getsitepackages()]
     if env.get("PYTHONPATH"):

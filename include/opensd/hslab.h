@@ -27,7 +27,6 @@ class HSlab;
 
 namespace model {
 extern vector<std::shared_ptr<HSlab>> hslabs;
-extern vector<std::shared_ptr<HSlab>> hslabs_owned;
 } // namespace model
 
 //==============================================================================
@@ -61,47 +60,9 @@ public:
   double mean_ht;
   double uheat_transfer;
   double dheat_transfer;
-  vector<double> boundary_heat_rates; //!< Pending wall rates, u side then d side.
-  // double eps_h;
-  // double eps_p;
   vector<std::shared_ptr<Layer>> layers;
   vector<std::shared_ptr<SNode>> uwnodes;
   vector<std::shared_ptr<SNode>> dwnodes;
-  MPI_Comm comm = MPI_COMM_NULL;
-  int rank_in_comm = -1;
-  int comm_size = 0;
-  int root_world_rank = -1;
-  // vector<std::shared_ptr<Node>> nodes_owned;
-  // vector<std::shared_ptr<Node>> ghost_nodes_owned1;
-  // std::map<int, std::vector<std::shared_ptr<Node>>> ghost_nodes_owned;
-  // std::map<int, std::vector<std::shared_ptr<Face>>> ghost_faces_owned;
-  // vector<int> indices_owned;
-  // vector<int> face_indices_owned;
-  // vector<PetscInt> ghost_indices_owned;
-  // vector<PetscInt> ghost_face_indices_owned;
-  // vector<PetscInt> ghost_face_global_indices;
-  // vector<PetscInt> old2new;
-  // vector<PetscInt> face_old2new;
-  // vector<std::shared_ptr<Pipe>> pipes;
-  // vector<BC> bcs;
-  // vector<std::shared_ptr<Face>> faces;
-  // vector<std::shared_ptr<Face>> faces_owned;
-  // vector<int> Pbound_ind;
-  // Mat A;
-  // Vec b;
-  // Vec pc;
-  // Mat Ah;
-  // Vec bh;
-  // Vec enth;
-  // KSP ksp;
-  // KSP ksph;
-  // Vec vflow_gues_local, aminus_local, aplus_local, bplus_local, bminus_local;
-  // Vec rhomass_local;
-  // Vec pc_local;
-  // Vec velocity_local;
-  // MPI_Comm comm;
-  // int rank_in_comm, comm_size;
-  //
   void save_to_hdf5(hid_t group_id) const;
   void load_from_hdf5(hid_t group_id);
   // //! Find a node by its identifier string

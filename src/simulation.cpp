@@ -29,17 +29,14 @@
 //! \brief Advance through the configured time slots and write the final restart state.
 //!
 //! Each coupled iteration converges mass and momentum before solving energy
-//! when temperature solving is enabled. In multirank transients, the HSLAB
-//! owner solves the solid energy system while fluid ranks compute a predictor
-//! using the previous interface state. The fluid ranks then correct the
-//! predictor using the new wall state. Setting `OPENSD_LAGGED_COUPLING` skips
-//! the correction. All ranks use the global residual maxima to decide when
-//! to advance to the next time slot.
+//! when temperature solving is enabled. Coupled models solve all solids
+//! on rank zero before the fluid energy equations.
 
 int opensd_run()
 {
   using namespace opensd;
 
+  if (mpi::intracomm == MPI_COMM_NULL) return 0;
   const double start_time = MPI_Wtime();
 
   opensd::simulation::time_total.start();
@@ -126,30 +123,11 @@ int opensd_run()
       }
 
       if (settings::temp_solve) {
-        bool fluid_energy_predicted = false;
-        solid::sync_fluid_state();
-        if (mpi::n_procs > 1 && trans_sim) {
-          // Overlap the HSLAB solve on its owner with a fluid energy predictor
-          // that uses the previous interface state. Publish the new wall state
-          // before the corrective solve.
-          solid::exec_energy(simulation::current_time, simulation::delt,
-                             trans_sim, alpha_heat, main_iter, false);
-          exec_energy(simulation::current_time, simulation::delt, trans_sim, alpha_ener, main_iter);
-          fluid_energy_predicted = true;
-          solid::sync_solid_state();
-        } else {
+        if (!model::hslabs.empty())
           solid::exec_energy(simulation::current_time, simulation::delt,
                              trans_sim, alpha_heat, main_iter);
-        }
-        // Setting OPENSD_LAGGED_COUPLING skips only the transient correction.
-        if (!fluid_energy_predicted ||
-            std::getenv("OPENSD_LAGGED_COUPLING") == nullptr)
-          exec_energy(simulation::current_time, simulation::delt, trans_sim,
-                      alpha_ener, main_iter);
-        // Return the updated fluid boundary temperatures to the HSLAB owners
-        // before evaluating the coupled residuals.
-        solid::sync_boundary_temperatures();
-        // std::exit(1);
+        exec_energy(simulation::current_time, simulation::delt, trans_sim,
+                    alpha_ener, main_iter);
 
         std::tie(converged, eps_m, eps_p, eps_h, eps_t) = check_conv(simulation::current_time, simulation::delt, trans_sim, alpha_mom, alpha_ener, "all", alpha_heat);
 
@@ -416,7 +394,7 @@ int opensd_simulation_init()
   using namespace opensd;
 
   // Skip if simulation has already been initialized
-  if (simulation::initialized)
+  if (mpi::intracomm == MPI_COMM_NULL || simulation::initialized)
     return 0;
 
 
